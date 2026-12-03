@@ -13,6 +13,6 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "minimatch-modern": "npm:minimatch@11.0.4"
+    "minimatch-modern": "npm:minimatch@11.0.10"
   }
 }

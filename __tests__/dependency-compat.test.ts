@@ -91,10 +91,10 @@ describe('Dependency compatibility', () => {
         const requireFromDeepmerge = createRequire(require.resolve('deepmerge'))
 
         expect(require('minimatch/package.json')).toMatchObject({name: '@keeper-security/minimatch-compat', version: '1.0.0', license: 'MIT'})
-        expect(requireFromMinimatch('minimatch-modern/package.json')).toMatchObject({name: 'minimatch', version: '11.0.4'})
+        expect(requireFromMinimatch('minimatch-modern/package.json')).toMatchObject({name: 'minimatch', version: '11.0.10'})
         expect(require('deepmerge/package.json')).toMatchObject({name: '@keeper-security/deepmerge-compat', version: '1.0.0', license: 'MIT'})
         expect(requireFromDeepmerge('@fastify/deepmerge/package.json')).toMatchObject({name: '@fastify/deepmerge', version: '3.2.4'})
-        expect(requireFromJestConfig('glob/package.json')).toMatchObject({name: 'glob', version: '14.0.3'})
+        expect(requireFromJestConfig('glob/package.json')).toMatchObject({name: 'glob', version: '14.0.7'})
         expect(requireFromLegacyRimraf('glob/package.json')).toMatchObject({name: 'glob', version: '7.2.3'})
     })
 

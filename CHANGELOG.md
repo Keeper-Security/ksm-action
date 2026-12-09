@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.1]
+
+### Changed
+- Updated build, lint, and test dependencies. The shipped action does not change.
+
 ## [1.4.0]
 
 ### Changed

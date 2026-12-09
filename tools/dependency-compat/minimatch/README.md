@@ -1,6 +1,6 @@
 # minimatch development adapter
 
-This package uses `minimatch@11.0.4` through the `minimatch-modern` alias.
+This package uses `minimatch@11.0.10` through the `minimatch-modern` alias.
 It supplies the interfaces that the installed development tools use.
 It does not implement the full API of earlier minimatch versions.
 It supplies runtime exports only, not TypeScript type declarations.

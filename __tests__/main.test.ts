@@ -958,6 +958,33 @@ describe('Create Record (create-if-missing)', () => {
         expect(errorThrown).toBeInstanceOf(KsmActionError)
         expect(errorThrown.type).toBe(KsmErrorType.RECORD_NOT_FOUND)
     })
+
+    test('Reports a permission error when the target folder is not editable', async () => {
+        mockOps.createSecret = jest.fn(async () => {
+            throw new Error('Folder NSF_FOLDER_UID is not editable')
+        }) as any
+
+        const input = {
+            uid: 'NewRecord',
+            selector: 'field',
+            notation: 'NewRecord/field/password',
+            destination: 'new-password-123',
+            operationType: 1,
+            destinationType: 3
+        }
+
+        let errorThrown: any
+        try {
+            await action.storeFieldValue({} as any, input)
+        } catch (error) {
+            errorThrown = error
+        }
+
+        expect(errorThrown).toBeInstanceOf(KsmActionError)
+        expect(errorThrown.type).toBe(KsmErrorType.PERMISSION_DENIED)
+        expect(errorThrown.message).toContain('Permission denied when trying to create')
+        expect(errorThrown.message).toContain('is not editable')
+    })
 })
 
 describe('Sequential Store Operations on Same Record', () => {

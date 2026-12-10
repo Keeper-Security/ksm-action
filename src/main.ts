@@ -382,8 +382,11 @@ const handleKsmError = (error: unknown, operation: string, notation: string, log
         throw new KsmActionError(KsmErrorType.NETWORK_ERROR, `Record out of sync: ${notation}. Retry needed.`, {originalError: errorMessage, retryable: true})
     }
 
-    // Check for not found errors
-    const isNotFoundError = errorObj?.error === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist')
+    // A create cannot fail because a record is missing. The SDK names the folder in these errors
+    // ("folder key for X not found"), so matching the text here would hide the real cause.
+    const isNotFoundError =
+        operation !== 'create' &&
+        (errorObj?.error === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist'))
 
     if (isNotFoundError) {
         logger.error(`❌ Record Not Found: ${notation}`)

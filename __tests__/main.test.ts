@@ -958,6 +958,36 @@ describe('Create Record (create-if-missing)', () => {
         expect(errorThrown).toBeInstanceOf(KsmActionError)
         expect(errorThrown.type).toBe(KsmErrorType.RECORD_NOT_FOUND)
     })
+
+    test('Shows the SDK message when the target folder is not found, not Record Not Found', async () => {
+        const sdkMessage =
+            'Unable to create record - folder key for SUBFOLDER_UID not found. An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.'
+        mockOps.createSecret = jest.fn(async () => {
+            throw new Error(sdkMessage)
+        }) as any
+
+        const input = {
+            uid: 'NewRecord',
+            selector: 'field',
+            notation: 'NewRecord/field/password',
+            destination: 'new-password-123',
+            operationType: 1,
+            destinationType: 3
+        }
+
+        let errorThrown: any
+        try {
+            await action.storeFieldValue({} as any, input)
+        } catch (error) {
+            errorThrown = error
+        }
+
+        expect(errorThrown).toBeInstanceOf(KsmActionError)
+        expect(errorThrown.type).not.toBe(KsmErrorType.RECORD_NOT_FOUND)
+        const errorLines = mockLogger.error.mock.calls.map((call: any[]) => String(call[0]))
+        expect(errorLines.some((line: string) => line.includes(sdkMessage))).toBe(true)
+        expect(errorLines.some((line: string) => line.includes('Record Not Found'))).toBe(false)
+    })
 })
 
 describe('Sequential Store Operations on Same Record', () => {

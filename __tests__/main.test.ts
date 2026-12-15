@@ -67,11 +67,13 @@ class MockKsmOperations implements IKsmOperations {
         const record = this.mockRecords.get(uid)
         if (!record) throw new Error('Record not found')
 
-        if (parts[1] === 'field' && parts[2]) {
+        // The SDK matches the selector case-insensitively, so the mock does too.
+        const selector = parts[1]?.toLowerCase()
+        if (selector === 'field' && parts[2]) {
             const field = record.data.fields?.find((f: any) => f.type === parts[2])
             return field?.value?.[0] || ''
         }
-        if (parts[1] === 'file') {
+        if (selector === 'file') {
             return {name: parts[2] || 'file.txt', data: new Uint8Array([1, 2, 3])}
         }
         return ''
@@ -299,6 +301,68 @@ describe('Selector case handling', () => {
     test.each([`${uid}/FILE/report.pdf > out`, `${uid}/File/report.pdf > env:OUT`])('uppercase file selector in "%s" downloads to a file', line => {
         const [parsed] = parseSecretsInputs([line])
         expect(parsed.destinationType).toBe(2) // DestinationType.file
+    })
+})
+
+describe('Uppercase selector through run()', () => {
+    const uid = 'BediNKCMG21ztm5xGYgNww'
+    const tmpFile = path.join(process.cwd(), '__tests__', 'selector-case.tmp')
+    let mockOps: MockKsmOperations
+    let mockLogger: any
+
+    const runWith = async (lines: string[]) => {
+        mockLogger.getInput = jest.fn((name: string) => (name === 'keeper-secret-config' ? 'eyJ0ZXN0IjogdHJ1ZX0=' : ''))
+        mockLogger.getMultilineInput = jest.fn(() => lines)
+        await new KsmAction(mockOps, mockLogger).run()
+    }
+
+    beforeEach(() => {
+        mockOps = new MockKsmOperations()
+        mockLogger = createTestLogger()
+        mockOps.mockRecords.set(uid, {
+            recordUid: uid,
+            data: {
+                fields: [
+                    {type: 'login', value: ['admin@example.com']},
+                    {type: 'notes', value: ['old notes']}
+                ]
+            }
+        })
+    })
+
+    afterEach(() => {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile)
+    })
+
+    test('FILE retrieve to a file: destination downloads the file', async () => {
+        await runWith([`${uid}/FILE/report.txt > file:${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'downloadFile')).toHaveLength(1)
+        expect([...fs.readFileSync(tmpFile)]).toEqual([1, 2, 3])
+    })
+
+    test('File retrieve without a file: prefix downloads instead of printing the file object', async () => {
+        await runWith([`${uid}/File/report.txt > ${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'downloadFile')).toHaveLength(1)
+        expect(mockLogger.setOutput).not.toHaveBeenCalled()
+    })
+
+    test('FIELD store updates the standard field', async () => {
+        await runWith([`${uid}/FIELD/notes < updated notes`])
+
+        const record = mockOps.mockRecords.get(uid)
+        expect(record.data.fields.find((f: any) => f.type === 'notes').value[0]).toBe('updated notes')
+        expect(record.data.custom ?? []).toHaveLength(0)
+    })
+
+    test('FILE store whose last part is a field type uploads the file and writes no custom field', async () => {
+        fs.writeFileSync(tmpFile, 'file upload content')
+
+        await runWith([`${uid}/FILE/password < file:${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'uploadFile')).toHaveLength(1)
+        expect(mockOps.mockRecords.get(uid).data.custom ?? []).toHaveLength(0)
     })
 })
 

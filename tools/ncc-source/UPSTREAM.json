@@ -15,7 +15,8 @@
     },
     {
       "path": "src/cli.js",
-      "sha256": "9004e4d7b9bef8b2022a385178119cf56d117ab1c22a98c5c07510324eb4770b"
+      "sha256": "9004e4d7b9bef8b2022a385178119cf56d117ab1c22a98c5c07510324eb4770b",
+      "localSha256": "885b961685c1ef25ba96bf7fcf972c4cf2017433c385736186185637aa9ff5e1"
     },
     {
       "path": "src/index.js",

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
 const { resolve, relative, dirname, sep } = require("path");
-const glob = require("glob");
+const { glob } = require("glob");
 const shebangRegEx = require("./utils/shebang");
 const rimraf = require("rimraf");
 const crypto = require("crypto");
-const { writeFileSync, unlink, existsSync, symlinkSync } = require("fs");
+const { writeFileSync, existsSync, symlinkSync } = require("fs");
+const { unlink } = require("fs/promises");
 const { hasTypeModule } = require('./utils/has-type-module');
 const mkdirp = require("mkdirp");
 const { version: nccVersion } = require('../package.json');
@@ -285,14 +286,9 @@ async function runCmd (argv, stdout, stderr) {
 
         outDir = outDir || resolve(eval("'dist'"));
         mkdirp.sync(outDir);
-        // remove all existing ".js" and ".cjs" files in the out directory
-        await Promise.all(
-          (await new Promise((resolve, reject) =>
-            glob(outDir + '/**/*.(js|cjs)', (err, files) => err ? reject(err) : resolve(files))
-          )).map(file =>
-            new Promise((resolve, reject) => unlink(file, err => err ? reject(err) : resolve())
-          ))
-        );
+        // Keep the existing output cleanup pattern.
+        const oldFiles = await glob("**/*.(js|cjs)", { cwd: outDir, absolute: true, nodir: true, nocase: false });
+        await Promise.all(oldFiles.map(file => unlink(file)));
         writeFileSync(`${outDir}/index${ext}`, code, { mode: code.match(shebangRegEx) ? 0o777 : 0o666 });
         if (map) writeFileSync(`${outDir}/index${ext}.map`, map);
 

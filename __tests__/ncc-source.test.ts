@@ -16,7 +16,7 @@ type Upstream = {
     version: string
     commit: string
     license: string
-    files: {path: string; sha256: string}[]
+    files: {path: string; sha256: string; localSha256?: string}[]
 }
 
 type CompileResult = {
@@ -61,7 +61,7 @@ describe('Local ncc source build', () => {
         }
     })
 
-    test('retains the exact upstream source and license', () => {
+    test('matches the recorded source and license hashes', () => {
         expect(fs.lstatSync(path.resolve(__dirname, '../node_modules/@keeper-security/ncc-source')).isSymbolicLink()).toBe(false)
         expect(toolRoot).not.toBe(sourceRoot)
         const upstream = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'UPSTREAM.json'), 'utf8')) as Upstream
@@ -73,10 +73,15 @@ describe('Local ncc source build', () => {
         for (const root of [sourceRoot, toolRoot]) {
             for (const file of upstream.files) {
                 const bytes = fs.readFileSync(path.join(root, file.path))
-                expect(createHash('sha256').update(bytes).digest('hex')).toBe(file.sha256)
+                expect(createHash('sha256').update(bytes).digest('hex')).toBe(file.localSha256 ?? file.sha256)
             }
             expect(fs.readFileSync(path.join(root, 'LICENSE'), 'utf8')).toContain('Copyright 2018 ZEIT, Inc.')
         }
+    })
+
+    test('uses glob 14.0.7 in the installed CLI', () => {
+        const requireFromCli = createRequire(path.join(toolRoot, 'src/cli.js'))
+        expect(requireFromCli('glob/package.json')).toMatchObject({name: 'glob', version: '14.0.7'})
     })
 
     test(
@@ -95,10 +100,20 @@ describe('Local ncc source build', () => {
                 path.join(fixture, 'index.js'),
                 'const fs=require("node:fs");const path=require("node:path");const value=require("fixture-dependency");console.log(value+":"+fs.readFileSync(path.join(__dirname,"asset.txt"),"utf8"));\n'
             )
-            const output = path.join(fixture, 'dist')
+            const output = path.join(fixture, 'dist [build]')
+            const otherFile = path.join(output, 'nested', 'keep.cjs')
+            const oldFile = process.platform === 'win32' ? undefined : path.join(output, 'nested', 'old.(js|cjs)')
+            write(otherFile, 'keep-value')
+            if (oldFile) {
+                write(oldFile, 'old-value')
+            }
             run(cli, ['build', path.join(fixture, 'index.js'), '--out', output, '--source-map', '--license', 'licenses.txt', '--no-cache'], fixture)
             expect(run(path.join(output, 'index.js'), [], fixture).trim()).toBe('dependency-value:asset-value')
             expect(fs.readFileSync(path.join(output, 'asset.txt'), 'utf8')).toBe('asset-value')
+            expect(fs.readFileSync(otherFile, 'utf8')).toBe('keep-value')
+            if (oldFile) {
+                expect(fs.existsSync(oldFile)).toBe(false)
+            }
             expect(fs.readFileSync(path.join(output, 'licenses.txt'), 'utf8')).toContain('fixture-dependency')
             const sourceMap = JSON.parse(fs.readFileSync(path.join(output, 'index.js.map'), 'utf8')) as {sources: string[]}
             expect(sourceMap.sources.some(source => source.endsWith('/index.js'))).toBe(true)

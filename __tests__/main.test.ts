@@ -281,6 +281,27 @@ describe('Store Operation Parsing', () => {
     })
 })
 
+describe('Selector case handling', () => {
+    const uid = 'BediNKCMG21ztm5xGYgNww'
+
+    test.each([
+        [`${uid}/FIELD/password > out`, 'field'],
+        [`${uid}/Field/password < newpass`, 'field'],
+        [`${uid}/Custom_Field/token > out`, 'custom_field'],
+        [`${uid}/CUSTOM_FIELD/token < newtoken`, 'custom_field'],
+        [`${uid}/FILE/report.pdf < ./report.pdf`, 'file'],
+        [`${uid}/File/report.pdf > ./report.pdf`, 'file']
+    ])('selector in "%s" is normalized to "%s"', (line, expectedSelector) => {
+        const [parsed] = parseSecretsInputs([line])
+        expect(parsed.selector).toBe(expectedSelector)
+    })
+
+    test.each([`${uid}/FILE/report.pdf > out`, `${uid}/File/report.pdf > env:OUT`])('uppercase file selector in "%s" downloads to a file', line => {
+        const [parsed] = parseSecretsInputs([line])
+        expect(parsed.destinationType).toBe(2) // DestinationType.file
+    })
+})
+
 describe('KsmAction Store Operations', () => {
     let mockOps: MockKsmOperations
     let mockLogger: any

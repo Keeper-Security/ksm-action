@@ -31,6 +31,9 @@ inputs:
     description: 'Maximum seconds to wait for a single Keeper backend throttle retry before failing fast instead of blocking. One SDK backoff wait can reach about 220 seconds. Raise this value to allow the full SDK backoff.'
     required: false
     default: '60'
+  oidc-audience:
+    description: 'Audience of the GitHub ID token for OIDC authentication. Only used when the Keeper configuration uses OIDC. Default: https://<Keeper host from the configuration>.'
+    required: false
 runs:
   using: 'node24'
   main: 'dist/index.js'

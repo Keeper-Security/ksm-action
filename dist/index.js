@@ -338,6 +338,13 @@ const handleKsmError = (error, operation, notation, logger = core, context = {})
     catch (_c) {
         // Not JSON, continue with string matching
     }
+    // The SDK reports a refused OIDC token as access_denied. Without this early return the text match
+    // below would send the user to the shared-folder settings, which is not where the fix is.
+    if (errorMessage.includes('rejected the OIDC request')) {
+        logger.error(`❌ Keeper rejected the OIDC token for ${notation}`);
+        logger.error(`   Check the federated client in Keeper: the issuer, the subject (the sub claim, which changes with the environment name), and the audience.`);
+        throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Keeper rejected the OIDC token. Check that the issuer, subject and audience of the federated client match this workflow. ${errorMessage}`, { originalError: errorMessage });
+    }
     // Check for permission errors - both JSON and string formats
     const isPermissionError = (errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'access_denied' ||
         ((_a = errorObj === null || errorObj === void 0 ? void 0 : errorObj.message) === null || _a === void 0 ? void 0 : _a.includes('not editable')) ||
@@ -583,6 +590,22 @@ class KsmAction {
             }
         });
     }
+    // Only a refused OIDC token is routed through handleKsmError here. Sending every retrieve error there would
+    // relabel permission and not-found errors on a path that has never done that.
+    getSecretsForRetrieve(options, filter) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            try {
+                return yield this.ksmOps.getSecrets(options, filter);
+            }
+            catch (error) {
+                if (((_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : '').includes('rejected the OIDC request')) {
+                    return handleKsmError(error, 'retrieve', 'the retrieve request', this.logger);
+                }
+                throw error;
+            }
+        });
+    }
     runStoreGroup(options_1, ops_1) {
         return __awaiter(this, arguments, void 0, function* (options, ops, retryCount = 0) {
             const pending = new Set(ops);
@@ -814,6 +837,24 @@ class KsmAction {
                     storage,
                     throttleSleep: (0, exports.buildThrottleSleep)(maxThrottleWaitSeconds * 1000)
                 };
+                if ((yield storage.getString('authType')) === 'oauth') {
+                    const hostname = yield storage.getString('hostname');
+                    const audience = this.logger.getInput('oidc-audience') || `https://${hostname}`;
+                    // GitHub ID tokens expire in minutes, so the SDK asks for a fresh one on every request attempt.
+                    options.oidcToken = () => __awaiter(this, void 0, void 0, function* () {
+                        let token;
+                        try {
+                            token = yield this.logger.getIDToken(audience);
+                        }
+                        catch (_a) {
+                            // Do not use the word "permission" here: handleKsmError classifies on it and would
+                            // report a folder write-access problem. Do not echo the cause: it can carry request details.
+                            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job so the runner can issue OIDC tokens.');
+                        }
+                        this.logger.setSecret(token);
+                        return token;
+                    });
+                }
                 // Separate operations by type
                 const retrieveOps = inputs.filter(i => i.operationType === OperationType.retrieve);
                 const storeOps = inputs.filter(i => i.operationType === OperationType.store);
@@ -826,13 +867,13 @@ class KsmAction {
                         return !rxUid.test(e);
                     });
                     let uidFilter = recordUids && !hasTitles ? recordUids : undefined;
-                    let secrets = yield this.ksmOps.getSecrets(options, uidFilter);
+                    let secrets = yield this.getSecretsForRetrieve(options, uidFilter);
                     // there's a slight chance a valid title to match a recordUID (22 url-safe base64 chars)
                     // or a missing record or record not shared to the KSM App - we need to pull all records
                     if (uidFilter && secrets.records.length < recordUids.length) {
                         uidFilter = undefined;
                         this.logger.debug(`KSM Didn't get expected num records - requesting all (search by title or missing UID /not shared to the app/)`);
-                        secrets = yield this.ksmOps.getSecrets(options, uidFilter);
+                        secrets = yield this.getSecretsForRetrieve(options, uidFilter);
                     }
                     this.logger.debug(`Retrieved [${secrets.records.length}] secrets`);
                     if (secrets.warnings) {
@@ -4732,7 +4773,7 @@ function copyFile(srcFile, destFile, force) {
 
 "use strict";
 var __webpack_unused_export__;
-/* Version: 18.0.0 - December 3, 2026 20:17:03 */
+/* Version: 18.1.0 - December 16, 2026 19:29:43 */
 
 
 var https = __nccwpck_require__(5692);
@@ -4952,6 +4993,11 @@ const timeoutError = (url, timeoutMs) => new KeeperError(`Request to ${truncateU
 
 // deadlineSignal() and its helpers live in deadline.ts so they stay internal: this module is
 // re-exported wholesale from the node entry point, and only the default belongs in the public API.
+/**
+ * Returns the Authorization header for a payload: the EncryptedBearer header for an OIDC config, or
+ * the Signature header for a config that signs. Use it in a custom queryFunction.
+ */
+const authorizationHeader = (payload) => { var _a; return (_a = payload.authorization) !== null && _a !== void 0 ? _a : `Signature ${exports.iD.bytesToBase64(payload.signature)}`; };
 function connectPlatform(p) {
     exports.iD = p;
 }
@@ -5219,6 +5265,14 @@ function tryParseInt(value, defaultValue = 0) {
     else
         return parsedValue; // Return the parsed value.
 }
+
+// A token must be a signed JWT in compact form: three base64url parts, joined by dots. The SDK
+// checks the shape and the length for every source. A value that is not a JWT fails before any
+// request.
+const OIDC_TOKEN_MAX_LENGTH = 16384;
+const OIDC_TOKEN_RULE = `three base64url parts, at most ${OIDC_TOKEN_MAX_LENGTH} characters`;
+const OIDC_TOKEN_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const isOidcTokenShape = (token) => token.length <= OIDC_TOKEN_MAX_LENGTH && OIDC_TOKEN_SHAPE.test(token);
 
 let customProxyAgent;
 const setCustomProxyAgent = (proxyAgent) => {
@@ -5573,6 +5627,97 @@ const getRandomCharacterInCharset = (charset) => __awaiter(void 0, void 0, void 
 const getProxyAgent = () => {
     return customProxyAgent || undefined;
 };
+// A valid token file is much smaller than this. The limit keeps a wrong path from filling memory.
+const MAX_OIDC_TOKEN_FILE_BYTES = 16384;
+const oidcTokenFileError = (problem) => new KeeperError(`The OIDC token file named by KSM_OIDC_TOKEN_FILE ${problem}`);
+const readOidcTokenFile = (tokenFile) => {
+    var _a;
+    let fd;
+    try {
+        // statSync follows symlinks, so a projected Kubernetes token (a symlink) still works.
+        // A FIFO or a device fails this check and is never opened.
+        const stats = fs.statSync(tokenFile);
+        if (!stats.isFile()) {
+            throw oidcTokenFileError('is not a regular file');
+        }
+        if (stats.size > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`);
+        }
+        // The path can change after statSync. O_NONBLOCK keeps the open from waiting on a FIFO.
+        // fstatSync then checks the file that is open.
+        fd = fs.openSync(tokenFile, fs.constants.O_RDONLY | ((_a = fs.constants.O_NONBLOCK) !== null && _a !== void 0 ? _a : 0));
+        if (!fs.fstatSync(fd).isFile()) {
+            throw oidcTokenFileError('is not a regular file');
+        }
+        // Read at most one byte more than the limit, so a file that grew after statSync fails too.
+        const buffer = Buffer.alloc(MAX_OIDC_TOKEN_FILE_BYTES + 1);
+        let length = 0;
+        while (length < buffer.length) {
+            const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+            if (count === 0) {
+                break;
+            }
+            length += count;
+        }
+        if (length > MAX_OIDC_TOKEN_FILE_BYTES) {
+            throw oidcTokenFileError(`is larger than ${MAX_OIDC_TOKEN_FILE_BYTES} bytes`);
+        }
+        return buffer.toString('utf8', 0, length);
+    }
+    catch (e) {
+        if (e instanceof KeeperError) {
+            throw e;
+        }
+        // Any other error gets one fixed text with only the error code, such as ENOENT. The path
+        // and the system message stay out of it.
+        const code = e === null || e === void 0 ? void 0 : e.code;
+        throw oidcTokenFileError(typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)
+            ? `could not be read (${code})`
+            : 'could not be read');
+    }
+    finally {
+        if (fd !== undefined) {
+            try {
+                fs.closeSync(fd);
+            }
+            catch (_b) {
+                // The read is complete. A failed close does not change the result.
+            }
+        }
+    }
+};
+// The file is read on every call so a rotated token (a projected Kubernetes token, for example)
+// is picked up without a restart. An empty variable counts as not set. A set but bad file is an
+// error: missing, unreadable, not a regular file, too large, empty, or not a JWT. It does not fall
+// back to KSM_OIDC_TOKEN, because that would send a different identity than the one configured.
+// A KSM_OIDC_TOKEN of only white space, or not a JWT, is an error too. This function checks the
+// shape, so the message names the variable. Messages name the source and never the path, the
+// content, or the underlying error text.
+const oidcTokenFromEnvironment = () => __awaiter(void 0, void 0, void 0, function* () {
+    const tokenFile = process.env.KSM_OIDC_TOKEN_FILE;
+    if (tokenFile) {
+        const token = readOidcTokenFile(tokenFile).trim();
+        if (!token) {
+            throw oidcTokenFileError('is empty');
+        }
+        if (!isOidcTokenShape(token)) {
+            throw new KeeperError(`The OIDC token in the file named by KSM_OIDC_TOKEN_FILE is not a signed JWT (${OIDC_TOKEN_RULE})`);
+        }
+        return token;
+    }
+    const value = process.env.KSM_OIDC_TOKEN;
+    if (!value) {
+        return undefined;
+    }
+    const token = value.trim();
+    if (!token) {
+        throw new KeeperError('The OIDC token in KSM_OIDC_TOKEN is empty');
+    }
+    if (!isOidcTokenShape(token)) {
+        throw new KeeperError(`The OIDC token in KSM_OIDC_TOKEN is not a signed JWT (${OIDC_TOKEN_RULE})`);
+    }
+    return token;
+});
 const nodePlatform = {
     bytesToBase64: bytesToBase64,
     base64ToBytes: base64ToBytes,
@@ -5598,7 +5743,8 @@ const nodePlatform = {
     getHmacDigest: getHmacDigest,
     getRandomNumber: getRandomNumber,
     getRandomCharacterInCharset: getRandomCharacterInCharset,
-    setCustomProxyAgent: setCustomProxyAgent
+    setCustomProxyAgent: setCustomProxyAgent,
+    oidcTokenFromEnvironment: oidcTokenFromEnvironment
 };
 
 function getValue(secrets, notation) {
@@ -5966,7 +6112,7 @@ const decodeCacheBlob = (raw, cacheKey, maxCacheAgeMs) => __awaiter(void 0, void
     return decrypted.subarray(8);
 });
 
-let packageVersion = '18.0.0';
+let packageVersion = '18.1.0';
 const KEY_HOSTNAME = 'hostname'; // base url for the Secrets Manager service
 const KEY_SERVER_PUBLIC_KEY_ID = 'serverPublicKeyId';
 const KEY_SERVER_PUBLIC_KEY = 'serverPublicKey';
@@ -5974,6 +6120,8 @@ const KEY_CLIENT_ID = 'clientId';
 const KEY_CLIENT_KEY = 'clientKey'; // The key that is used to identify the client before public key
 const KEY_OWNER_PUBLIC_KEY = 'appOwnerPublicKey'; // The application owner public key, to create records
 const KEY_PRIVATE_KEY = 'privateKey'; // The client's private key
+const KEY_AUTH_TYPE = 'authType'; // 'oauth' marks a federated (OIDC) client, which has no private key
+const AUTH_TYPE_OIDC = 'oauth';
 // Throttle retry. The backend throttles HTTP 429 {"error":"throttled"}
 // per clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every
 // request, so the counter only clears after 10s of silence). The backend used HTTP 403 for
@@ -6282,7 +6430,83 @@ const getUidBytes = () => {
         bytes[0] = bytes[0] & dash[1];
     return bytes;
 };
+// Only the exact value 'oauth' marks an OIDC config. A case or space variant of it is an error, so
+// the SDK does not sign requests for a mistyped OIDC config. Other values sign as before.
+const isOidcStorage = (storage) => __awaiter(void 0, void 0, void 0, function* () {
+    const authType = yield storage.getString(KEY_AUTH_TYPE);
+    if (authType === AUTH_TYPE_OIDC) {
+        return true;
+    }
+    if (typeof authType === 'string' && authType.trim().toLowerCase() === AUTH_TYPE_OIDC) {
+        throw new KeeperError("The authType in the configuration must be 'oauth' in lowercase, with no spaces");
+    }
+    return false;
+});
+const oidcOwnerKeyWarned = new WeakSet();
+// Checked before any key export or request: an OIDC config has no private key to fall back on, so
+// a missing clientId or appKey would otherwise surface as an unrelated crypto error.
+const assertOidcStorage = (storage) => __awaiter(void 0, void 0, void 0, function* () {
+    if (!(yield storage.getString(KEY_CLIENT_ID))) {
+        throw new KeeperError('The OIDC configuration is missing clientId');
+    }
+    if (!(yield storage.getBytes(KEY_APP_KEY))) {
+        throw new KeeperError('The OIDC configuration is missing appKey');
+    }
+    if (!(yield storage.getString(KEY_OWNER_PUBLIC_KEY)) && !oidcOwnerKeyWarned.has(storage)) {
+        oidcOwnerKeyWarned.add(storage);
+        console.warn('WARNING: The OIDC configuration has no appOwnerPublicKey. Reads work, but creating records in classic shared folders and uploading files will fail.');
+    }
+});
+// Order: the oidcToken option, then KSM_OIDC_TOKEN_FILE, then KSM_OIDC_TOKEN (Node only). Runs for
+// every attempt so a rotated token is never reused. An oidcToken of undefined counts as not passed.
+// Returns the trimmed token. Messages name the source, never the value. An error that the oidcToken
+// function or the platform throws passes through unchanged.
+const resolveOidcToken = (option) => __awaiter(void 0, void 0, void 0, function* () {
+    let token;
+    let source;
+    if (option === undefined) {
+        if (!exports.iD.oidcTokenFromEnvironment) {
+            throw new KeeperError('No OIDC token source is configured. Pass the oidcToken option');
+        }
+        const value = yield exports.iD.oidcTokenFromEnvironment();
+        if (typeof value !== 'string' || value.trim() === '') {
+            throw new KeeperError('No OIDC token source is configured. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN');
+        }
+        token = value;
+        source = 'The OIDC token from KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN';
+    }
+    else if (typeof option === 'function') {
+        const value = yield option();
+        if (typeof value !== 'string') {
+            throw new KeeperError('The oidcToken function did not return a string');
+        }
+        token = value;
+        source = 'The token returned by the oidcToken function';
+    }
+    else if (typeof option === 'string') {
+        token = option;
+        source = 'The oidcToken option';
+    }
+    else {
+        throw new KeeperError('The oidcToken option is not a string or a function');
+    }
+    const trimmed = token.trim();
+    if (trimmed === '') {
+        throw new KeeperError(typeof option === 'function'
+            ? 'The oidcToken function returned an empty token'
+            : 'The oidcToken option is empty');
+    }
+    // The Node platform checks the shape of an environment token itself. This check also covers
+    // a custom platform.
+    if (!isOidcTokenShape(trimmed)) {
+        throw new KeeperError(`${source} is not a signed JWT (${OIDC_TOKEN_RULE})`);
+    }
+    return trimmed;
+});
 const prepareGetPayload = (storage, queryOptions) => __awaiter(void 0, void 0, void 0, function* () {
+    if (yield isOidcStorage(storage)) {
+        yield assertOidcStorage(storage);
+    }
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6307,7 +6531,17 @@ const prepareGetPayload = (storage, queryOptions) => __awaiter(void 0, void 0, v
     }
     return payload;
 });
+// Runs first in each payload builder and before any config write. An OIDC config with a missing
+// value fails here with a KeeperError. Other configs go on to their own checks.
+const assertOidcIfNeeded = (storage) => __awaiter(void 0, void 0, void 0, function* () {
+    const oidc = yield isOidcStorage(storage);
+    if (oidc) {
+        yield assertOidcStorage(storage);
+    }
+    return oidc;
+});
 const prepareUpdatePayload = (storage, record, updateOptions) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6341,6 +6575,7 @@ const prepareUpdatePayload = (storage, record, updateOptions) => __awaiter(void 
     return payload;
 });
 const prepareCompleteTransactionPayload = (storage, recordUid) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6353,6 +6588,7 @@ const prepareCompleteTransactionPayload = (storage, recordUid) => __awaiter(void
     return payload;
 });
 const prepareDeletePayload = (storage, recordUids) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6364,6 +6600,7 @@ const prepareDeletePayload = (storage, recordUids) => __awaiter(void 0, void 0, 
     };
 });
 const prepareDeleteFolderPayload = (storage_1, folderUids_1, ...args_1) => __awaiter(void 0, [storage_1, folderUids_1, ...args_1], void 0, function* (storage, folderUids, forceDeletion = false) {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6378,6 +6615,7 @@ const prepareDeleteFolderPayload = (storage_1, folderUids_1, ...args_1) => __awa
 const DRIVE_FOLDER_CREATE_REFUSED = 'Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder.';
 const DRIVE_FOLDER_UPDATE_REFUSED = 'Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder.';
 const DRIVE_FOLDER_HINT = 'An NSF (Keeper Drive) folder must be shared directly to the application and hold at least one record.';
+const OIDC_OWNER_KEY_MISSING = 'The OIDC configuration has no appOwnerPublicKey. The SDK needs it to create a record in a classic shared folder or to upload a file.';
 // create_secret rejects an NSF record body shorter than 412 encrypted bytes: 384 padded bytes plus
 // the 12-byte nonce and 16-byte tag. Spaces keep the padded JSON parseable.
 const padDriveRecord = (recordBytes) => {
@@ -6388,6 +6626,7 @@ const padDriveRecord = (recordBytes) => {
 // driveKeyUid is set for a record created in an NSF folder: the record key is wrapped with that
 // folder's key (AES-GCM) and the owner public key is not used.
 const prepareCreatePayload = (storage, createOptions, recordData, driveKeyUid) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6406,6 +6645,9 @@ const prepareCreatePayload = (storage, createOptions, recordData, driveKeyUid) =
     }
     const ownerPublicKey = yield storage.getBytes(KEY_OWNER_PUBLIC_KEY);
     if (!ownerPublicKey) {
+        if (yield isOidcStorage(storage)) {
+            throw new KeeperError(OIDC_OWNER_KEY_MISSING);
+        }
         throw new Error('Application owner public key is missing from the configuration');
     }
     const recordBytes = exports.iD.stringToBytes(JSON.stringify(recordData));
@@ -6426,6 +6668,7 @@ const prepareCreatePayload = (storage, createOptions, recordData, driveKeyUid) =
     };
 });
 const prepareCreateFolderPayload = (storage, createOptions, folderName) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6455,6 +6698,7 @@ const prepareCreateFolderPayload = (storage, createOptions, folderName) => __awa
 const isPlainJsonObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 // Supply the complete folderData to keep its other fields. Without it, the payload holds only the name.
 const prepareUpdateFolderPayload = (storage, folderUid, folderName, useGcm, folderData) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
@@ -6475,12 +6719,16 @@ const prepareUpdateFolderPayload = (storage, folderUid, folderName, useGcm, fold
     };
 });
 const prepareFileUploadPayload = (storage, ownerRecord, file) => __awaiter(void 0, void 0, void 0, function* () {
+    yield assertOidcIfNeeded(storage);
     const clientId = yield storage.getString(KEY_CLIENT_ID);
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
     }
     const ownerPublicKey = yield storage.getBytes(KEY_OWNER_PUBLIC_KEY);
     if (!ownerPublicKey) {
+        if (yield isOidcStorage(storage)) {
+            throw new KeeperError(OIDC_OWNER_KEY_MISSING);
+        }
         throw new Error('Application owner public key is missing from the configuration');
     }
     const fileData = {
@@ -6527,7 +6775,7 @@ const postFunction = (url, transmissionKey, payload, allowUnverifiedCertificate,
     return exports.iD.post(url, payload.payload, {
         PublicKeyId: transmissionKey.publicKeyId.toString(),
         TransmissionKey: exports.iD.bytesToBase64(transmissionKey.encryptedKey),
-        Authorization: `Signature ${exports.iD.bytesToBase64(payload.signature)}`
+        Authorization: authorizationHeader(payload)
     }, allowUnverifiedCertificate, timeoutMs);
 });
 // A stored id outside the bundled table (e.g. an older SDK build persisted an unvalidated
@@ -6602,6 +6850,27 @@ const readNormalizedString = (storage, key) => __awaiter(void 0, void 0, void 0,
     }
     return typeof value === 'string' ? value : String(value);
 });
+// This map holds a server key id that a rotation could not save, for each storage. An OIDC
+// config can have no serverPublicKeyId, so a new storage starts at the default key id. In a
+// read-only directory (a mounted Secret, for example), the save of the new id fails. Without
+// this map, every call then starts at the default key id and fails the same way. Only OIDC
+// configs add entries. A signature config still fails when the save fails.
+//
+// An entry applies only to the bundled keys. It applies only while the stored id is the id that
+// the failed save left in storage. If another id is stored later, that stored id wins. A
+// successful save removes the entry.
+//
+// The map also keeps a serverPublicKeyId option that an OIDC config could not save. The
+// write-once rule then applies to that id, as it applies to a stored id.
+const unsavedServerKeyIds = new WeakMap();
+// One warning for each storage, as for the missing appOwnerPublicKey.
+const unsavedServerKeyIdWarned = new WeakSet();
+const warnUnsavedServerKeyId = (storage) => {
+    if (!unsavedServerKeyIdWarned.has(storage)) {
+        unsavedServerKeyIdWarned.add(storage);
+        console.warn('WARNING: Could not save the serverPublicKeyId to the configuration. The SDK keeps the id in memory only.');
+    }
+};
 const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, function* () {
     return serializeOn(storage, () => __awaiter(void 0, void 0, void 0, function* () {
         const transmissionKey = exports.iD.getRandomBytes(32);
@@ -6619,7 +6888,11 @@ const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, f
             const encryptedKey = yield exports.iD.publicEncrypt(transmissionKey, customPublicKey);
             return { publicKeyId: keyNumber, key: transmissionKey, encryptedKey };
         }
-        const keyNumber = keyNumberString ? Number(keyNumberString) : DEFAULT_KEY_NUMBER;
+        // The custom-key branch above returns first, because a custom key pairs only with its own
+        // stored id.
+        const unsaved = unsavedServerKeyIds.get(storage);
+        const idString = unsaved && unsaved.stored === keyNumberString ? unsaved.rotated : keyNumberString;
+        const keyNumber = idString ? Number(idString) : DEFAULT_KEY_NUMBER;
         const effectiveKeyNumber = keyNumber in keeperPublicKeys ? keyNumber : DEFAULT_KEY_NUMBER;
         const encryptedKey = yield exports.iD.publicEncrypt(transmissionKey, keeperPublicKeys[effectiveKeyNumber]);
         return {
@@ -6629,9 +6902,15 @@ const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, f
         };
     }));
 });
-const encryptAndSignPayload = (storage, transmissionKey, payload) => __awaiter(void 0, void 0, void 0, function* () {
+const encryptAndSignPayload = (storage, transmissionKey, payload, oidcToken) => __awaiter(void 0, void 0, void 0, function* () {
     const payloadBytes = exports.iD.stringToBytes(JSON.stringify(payload));
     const encryptedPayload = yield exports.iD.encryptWithKey(payloadBytes, transmissionKey.key);
+    if (oidcToken !== undefined) {
+        // No private key exists for an OIDC client, so nothing is signed. The token is encrypted
+        // under this request's transmission key and never sent in the clear.
+        const encryptedToken = yield exports.iD.encryptWithKey(exports.iD.stringToBytes(oidcToken), transmissionKey.key);
+        return { payload: encryptedPayload, signature: new Uint8Array(), authorization: `EncryptedBearer ${exports.iD.bytesToBase64(encryptedToken)}` };
+    }
     const signatureBase = new Uint8Array(transmissionKey.encryptedKey.length + encryptedPayload.length);
     signatureBase.set(transmissionKey.encryptedKey, 0);
     signatureBase.set(encryptedPayload, transmissionKey.encryptedKey.length);
@@ -6734,7 +7013,27 @@ const persistServerPublicKeyOptions = (storage, serverPublicKey, serverPublicKey
             // rejected round trip on every call forever. Known cost: a caller who legitimately
             // wants to move a bundled-table pin to a different id later can't do it through this
             // branch alone once any id is stored; they'd need the key+id branch above.
-            yield storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, serverPublicKeyId);
+            // The same id in memory needs no new save. A different id in memory (from a
+            // rotation) stays when the save fails, so the option does not undo the rotation.
+            const unsaved = unsavedServerKeyIds.get(storage);
+            const inMemory = unsaved !== undefined && unsaved.stored === storedKeyId;
+            if (inMemory && unsaved.rotated === serverPublicKeyId) {
+                return;
+            }
+            try {
+                yield storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, serverPublicKeyId);
+            }
+            catch (e) {
+                // A signature config fails with the save error. An OIDC config keeps the id in
+                // memory (see unsavedServerKeyIds).
+                if (!(yield isOidcStorage(storage).catch(() => false))) {
+                    throw e;
+                }
+                if (!inMemory) {
+                    unsavedServerKeyIds.set(storage, { stored: storedKeyId, rotated: serverPublicKeyId });
+                }
+                warnUnsavedServerKeyId(storage);
+            }
         }
     }));
 });
@@ -6743,6 +7042,7 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
     // fails fast instead of mutating on-disk config first. Resolved once and reused across
     // retries rather than re-validating the same options.requestTimeoutMs on every iteration.
     const requestTimeoutMs = validateTimeoutMs(options.requestTimeoutMs);
+    const oidc = yield assertOidcIfNeeded(options.storage);
     yield persistServerPublicKeyOptions(options.storage, options.serverPublicKey, options.serverPublicKeyId);
     const hostName = yield options.storage.getString(KEY_HOSTNAME);
     if (!hostName) {
@@ -6754,7 +7054,8 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
     let keyRotationAttempt = 0;
     while (true) {
         const transmissionKey = yield generateTransmissionKey(options.storage);
-        const encryptedPayload = yield encryptAndSignPayload(options.storage, transmissionKey, payload);
+        const oidcToken = oidc ? yield resolveOidcToken(options.oidcToken) : undefined;
+        const encryptedPayload = yield encryptAndSignPayload(options.storage, transmissionKey, payload, oidcToken);
         const response = yield (transport || options.queryFunction || postFunction)(url, transmissionKey, encryptedPayload, options.allowUnverifiedCertificate, requestTimeoutMs);
         if (response.statusCode !== 200) {
             // .length, not truthiness: browser's empty-body Uint8Array is still truthy, unlike Node's null.
@@ -6813,10 +7114,41 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
                         if (keyRotationAttempt >= MAX_KEY_ROTATION_RETRIES) {
                             throw new KeeperError(`Server key rotation exhausted ${MAX_KEY_ROTATION_RETRIES} retries; transmission key id ${transmissionKey.publicKeyId} was not accepted`);
                         }
-                        yield options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString());
+                        try {
+                            yield options.storage.saveString(KEY_SERVER_PUBLIC_KEY_ID, suggestedKeyId.toString());
+                            unsavedServerKeyIds.delete(options.storage);
+                        }
+                        catch (e) {
+                            // A signature config keeps the old behavior, and the call fails with the
+                            // save error. An OIDC config keeps the new id in memory (see
+                            // unsavedServerKeyIds). The warning does not include the error message,
+                            // because that message holds the config name.
+                            if (!oidc) {
+                                throw e;
+                            }
+                            // A failed read must not hide the save error.
+                            let stored;
+                            try {
+                                stored = yield readNormalizedString(options.storage, KEY_SERVER_PUBLIC_KEY_ID);
+                            }
+                            catch (_a) {
+                                throw e;
+                            }
+                            unsavedServerKeyIds.set(options.storage, { stored, rotated: suggestedKeyId.toString() });
+                            warnUnsavedServerKeyId(options.storage);
+                        }
                     }));
                     keyRotationAttempt++;
                     continue;
+                }
+                if (oidc) {
+                    const code = resultCode(errorObj);
+                    if (typeof code === 'string' && code !== '') {
+                        throw new KeeperError(oidcRejectionMessage(response.statusCode, code, errorObj === null || errorObj === void 0 ? void 0 : errorObj.message, options.oidcToken));
+                    }
+                    if (response.statusCode === 400 && /^\s*</.test(fullErrorMessage)) {
+                        throw new KeeperError('The server rejected the request with HTTP 400 and an HTML page. A large OIDC token can cause this.');
+                    }
                 }
                 throw new Error(exports.iD.bytesToString(response.data.slice(0, 1000)));
             }
@@ -6827,6 +7159,17 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
             : new Uint8Array();
     }
 });
+// The text names the token source. The SDK never adds the token to it.
+const oidcRejectionMessage = (status, code, message, option) => {
+    let detail = '';
+    if (typeof message === 'string' && message.trim() !== '') {
+        detail = ': ' + message.trim().slice(0, 300).trimEnd().replace(/\.$/, '');
+    }
+    const source = typeof option === 'function'
+        ? 'the oidcToken function'
+        : option !== undefined ? 'the oidcToken option' : 'KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN';
+    return 'The server rejected the OIDC request (HTTP ' + status + ', ' + code.slice(0, 100) + ')' + detail + '. The SDK sent the token from ' + source + '.';
+};
 // A JSON.parse SyntaxError message can hold a slice of the input. Here the input is decrypted
 // data, so this function throws a fixed message and no text from the parser.
 const parseDecryptedJson = (decrypted, message, uid) => {
@@ -6889,7 +7232,9 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
     // dynamic key discovered via a one-time token must persist even if, say, clientId then turns
     // out to be missing) - but a caller-input mistake like an unusable requestTimeoutMs is a
     // different kind of failure, one that should produce no side effects at all, not even this one.
+    // The SDK checks an OIDC config first, so an invalid OIDC config gets no write.
     validateTimeoutMs(options.requestTimeoutMs);
+    yield assertOidcIfNeeded(storage);
     yield persistServerPublicKeyOptions(storage, options.serverPublicKey, options.serverPublicKeyId);
     const payload = yield prepareGetPayload(storage, queryOptions);
     const responseData = yield postQuery(options, 'get_secret', payload);
@@ -7216,6 +7561,9 @@ const getClientId = (clientKey) => __awaiter(void 0, void 0, void 0, function* (
     return exports.iD.bytesToBase64(clientKeyHash);
 });
 const initializeStorage = (storage, oneTimeToken, hostName) => __awaiter(void 0, void 0, void 0, function* () {
+    if (yield isOidcStorage(storage)) {
+        throw new KeeperError('This storage holds an OIDC client, which does not use a one-time token');
+    }
     const tokenParts = oneTimeToken.split(':');
     let host, clientKey;
     if (tokenParts.length === 1) {
@@ -8571,7 +8919,7 @@ const createCachingFunction = (storage, options = {}) => {
             response = yield exports.iD.post(url, payload.payload, {
                 PublicKeyId: transmissionKey.publicKeyId.toString(),
                 TransmissionKey: exports.iD.bytesToBase64(transmissionKey.encryptedKey),
-                Authorization: `Signature ${exports.iD.bytesToBase64(payload.signature)}`
+                Authorization: authorizationHeader(payload)
             }, allowUnverifiedCertificate, resolvedTimeoutMs);
         }
         catch (e) {
@@ -8678,6 +9026,7 @@ __webpack_unused_export__ = TrafficEncryptionSeedField;
 __webpack_unused_export__ = UrlField;
 __webpack_unused_export__ = WifiEncryptionField;
 __webpack_unused_export__ = addCustomField;
+__webpack_unused_export__ = authorizationHeader;
 __webpack_unused_export__ = completeTransaction;
 __webpack_unused_export__ = connectPlatform;
 __webpack_unused_export__ = createCachingFunction;

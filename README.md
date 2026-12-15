@@ -45,6 +45,49 @@ Upload files in a separate step after the record exists.
 For `date`, `birthDate`, and `expirationDate`, use ISO 8601 values.
 For example, use the date `2024-01-15` or the date-time value `2000-12-31T23:59:59Z`.
 
+## OIDC authentication
+
+The action can sign in to Keeper with a GitHub OIDC token. The workflow then stores no client key.
+Use a Keeper configuration that was created for OIDC (a federated client). This configuration has no private key.
+The action uses OIDC when the configuration sets `authType` to `oauth`.
+To learn how federated authentication works, see [Federated Identity with OAuth / OIDC](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc).
+To create the client, see [Creating a federated client device](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc/examples-usage#creating-a-federated-client-device).
+
+Give the job the `id-token: write` setting. Without it, GitHub does not issue a token and the action stops with an error.
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: Keeper-Security/ksm-action@v2
+        with:
+          keeper-secret-config: ${{ secrets.KSM_OIDC_CONFIG }}
+          secrets: |
+            AbCdEf1234567890abcdEf/field/password > env:DB_PASSWORD
+```
+
+The action asks GitHub for a new token before each request to Keeper. The action masks the token in logs.
+The token audience is `https://<Keeper host from the configuration>`. To use a different audience, set the `oidc-audience` input.
+
+In Keeper, set the issuer of the client to `https://token.actions.githubusercontent.com`.
+Set the subject to the `sub` claim of the job. Keeper compares the subject exactly, including letter case.
+The format of `sub` depends on the age of the repository:
+
+| Repository | Example `sub` for an environment named `production` |
+|---|---|
+| Created before 2026-07-15 and never renamed or transferred | `repo:my-org/my-repo:environment:production` |
+| Created on or after 2026-07-15, or renamed or transferred | `repo:my-org@1234567/my-repo@7654321:environment:production` |
+
+Use the format that your repository produces. To see the real value, print the claims of a test job with `github/actions-oidc-debugger`.
+A job without an environment has a different `sub`, for example `repo:my-org/my-repo:ref:refs/heads/main`.
+A job that a pull request triggers, and that has no environment, uses `repo:my-org/my-repo:pull_request`.
+
 ## Get Started
 
 - See our [official documentation page](https://docs.keeper.io/en/keeperpam/secrets-manager/integrations/github-actions) for GitHub Actions

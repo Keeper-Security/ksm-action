@@ -356,6 +356,18 @@ const handleKsmError = (error: unknown, operation: string, notation: string, log
         // Not JSON, continue with string matching
     }
 
+    // The SDK reports a refused OIDC token as access_denied. Without this early return the text match
+    // below would send the user to the shared-folder settings, which is not where the fix is.
+    if (errorMessage.includes('rejected the OIDC request')) {
+        logger.error(`❌ Keeper rejected the OIDC token for ${notation}`)
+        logger.error(`   Check the federated client in Keeper: the issuer, the subject (the sub claim, which changes with the environment name), and the audience.`)
+        throw new KsmActionError(
+            KsmErrorType.INVALID_CONFIG,
+            `Keeper rejected the OIDC token. Check that the issuer, subject and audience of the federated client match this workflow. ${errorMessage}`,
+            {originalError: errorMessage}
+        )
+    }
+
     // Check for permission errors - both JSON and string formats
     const isPermissionError =
         errorObj?.error === 'access_denied' ||
@@ -639,6 +651,19 @@ export class KsmAction {
         }
     }
 
+    // Only a refused OIDC token is routed through handleKsmError here. Sending every retrieve error there would
+    // relabel permission and not-found errors on a path that has never done that.
+    private async getSecretsForRetrieve(options: SecretManagerOptions, filter?: string[]): Promise<KeeperSecrets> {
+        try {
+            return await this.ksmOps.getSecrets(options, filter)
+        } catch (error) {
+            if (((error as Error)?.message ?? '').includes('rejected the OIDC request')) {
+                return handleKsmError(error, 'retrieve', 'the retrieve request', this.logger)
+            }
+            throw error
+        }
+    }
+
     private async runStoreGroup(options: SecretManagerOptions, ops: SecretsInput[], retryCount = 0): Promise<StoreResult> {
         const pending = new Set(ops)
         const failures: StoreFailure[] = []
@@ -875,9 +900,29 @@ export class KsmAction {
             } catch {
                 throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Keeper configuration is invalid. Check keeper-secret-config.')
             }
-            const options = {
+            const options: SecretManagerOptions = {
                 storage,
                 throttleSleep: buildThrottleSleep(maxThrottleWaitSeconds * 1000)
+            }
+            if ((await storage.getString('authType')) === 'oauth') {
+                const hostname = await storage.getString('hostname')
+                const audience = this.logger.getInput('oidc-audience') || `https://${hostname}`
+                // GitHub ID tokens expire in minutes, so the SDK asks for a fresh one on every request attempt.
+                options.oidcToken = async () => {
+                    let token: string
+                    try {
+                        token = await this.logger.getIDToken(audience)
+                    } catch {
+                        // Do not use the word "permission" here: handleKsmError classifies on it and would
+                        // report a folder write-access problem. Do not echo the cause: it can carry request details.
+                        throw new KsmActionError(
+                            KsmErrorType.INVALID_CONFIG,
+                            'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job so the runner can issue OIDC tokens.'
+                        )
+                    }
+                    this.logger.setSecret(token)
+                    return token
+                }
             }
 
             // Separate operations by type
@@ -895,13 +940,13 @@ export class KsmAction {
                 })
                 let uidFilter = recordUids && !hasTitles ? recordUids : undefined
 
-                let secrets = await this.ksmOps.getSecrets(options, uidFilter)
+                let secrets = await this.getSecretsForRetrieve(options, uidFilter)
                 // there's a slight chance a valid title to match a recordUID (22 url-safe base64 chars)
                 // or a missing record or record not shared to the KSM App - we need to pull all records
                 if (uidFilter && secrets.records.length < recordUids.length) {
                     uidFilter = undefined
                     this.logger.debug(`KSM Didn't get expected num records - requesting all (search by title or missing UID /not shared to the app/)`)
-                    secrets = await this.ksmOps.getSecrets(options, uidFilter)
+                    secrets = await this.getSecretsForRetrieve(options, uidFilter)
                 }
                 this.logger.debug(`Retrieved [${secrets.records.length}] secrets`)
 

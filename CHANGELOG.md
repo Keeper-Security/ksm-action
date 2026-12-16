@@ -10,6 +10,9 @@ All notable changes to this project will be documented in this file.
 - `create-if-missing` now sends one extra request, filtered to the target folder, before it creates a record. If that request does not list the folder, the step fails before any create request. This applies to a classic subfolder UID, to an NSF folder that has no record, and to an NSF folder that is not shared directly to the application.
 - Log lines for a skipped record name the record UID and the error class. They show message text only for errors that the SDK creates.
 
+### Fixed
+- Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs (KSM-1797).
+
 ## [1.4.1]
 
 ### Changed

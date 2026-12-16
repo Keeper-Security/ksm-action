@@ -286,7 +286,8 @@ const parseSecretsInputs = (inputs) => {
         try {
             const parsedNotation = (0, secrets_manager_core_1.parseNotation)(notation);
             uid = parsedNotation[1].text ? parsedNotation[1].text[0] : '';
-            selector = parsedNotation[2].text ? parsedNotation[2].text[0] : '';
+            // Lowercase the selector only. The notation keeps its case because field types such as birthDate are case-sensitive.
+            selector = parsedNotation[2].text ? parsedNotation[2].text[0].toLowerCase() : '';
         }
         catch (error) {
             // parseNotation error messages contain no input text. Do not add the input line or notation here.
@@ -369,8 +370,10 @@ const handleKsmError = (error, operation, notation, logger = core, context = {})
         // Throw a special error type that we can catch and retry
         throw new KsmActionError(KsmErrorType.NETWORK_ERROR, `Record out of sync: ${notation}. Retry needed.`, { originalError: errorMessage, retryable: true });
     }
-    // Check for not found errors
-    const isNotFoundError = (errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist');
+    // A create cannot fail because a record is missing. The SDK names the folder in these errors
+    // ("folder key for X not found"), so matching the text here would hide the real cause.
+    const isNotFoundError = operation !== 'create' &&
+        ((errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist'));
     if (isNotFoundError) {
         logger.error(`❌ Record Not Found: ${notation}`);
         logger.error(`   The record or field you're trying to update doesn't exist.`);

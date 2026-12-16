@@ -1,4 +1,5 @@
 import {expect, test, describe, beforeEach, afterEach, jest} from '@jest/globals'
+import {getValue} from '@keeper-security/secrets-manager-core'
 import {getRecordUids, parseSecretsInputs, KsmAction, KsmActionError, KsmErrorType, IKsmOperations, createRunner, serializeValue} from '../src/main'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -306,7 +307,9 @@ describe('Selector case handling', () => {
 
 describe('Uppercase selector through run()', () => {
     const uid = 'BediNKCMG21ztm5xGYgNww'
-    const tmpFile = path.join(process.cwd(), '__tests__', 'selector-case.tmp')
+    let tempDir: string
+    let tmpFile: string
+    let originalWorkspace: string | undefined
     let mockOps: MockKsmOperations
     let mockLogger: any
 
@@ -317,6 +320,10 @@ describe('Uppercase selector through run()', () => {
     }
 
     beforeEach(() => {
+        originalWorkspace = process.env.GITHUB_WORKSPACE
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ksm-action-selector-'))
+        tmpFile = path.join(tempDir, 'selector-case.tmp')
+        process.env.GITHUB_WORKSPACE = tempDir
         mockOps = new MockKsmOperations()
         mockLogger = createTestLogger()
         mockOps.mockRecords.set(uid, {
@@ -331,7 +338,12 @@ describe('Uppercase selector through run()', () => {
     })
 
     afterEach(() => {
-        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile)
+        if (originalWorkspace === undefined) {
+            delete process.env.GITHUB_WORKSPACE
+        } else {
+            process.env.GITHUB_WORKSPACE = originalWorkspace
+        }
+        fs.rmSync(tempDir, {recursive: true, force: true})
     })
 
     test('FILE retrieve to a file: destination downloads the file', async () => {
@@ -346,6 +358,18 @@ describe('Uppercase selector through run()', () => {
 
         expect(mockOps.callLog.filter(c => c.method === 'downloadFile')).toHaveLength(1)
         expect(mockLogger.setOutput).not.toHaveBeenCalled()
+    })
+
+    test('FIELD retrieve keeps the case of the birthDate field type', async () => {
+        mockOps.mockRecords.set(uid, {
+            recordUid: uid,
+            data: {fields: [{type: 'birthDate', value: [946684800000]}]}
+        })
+        mockOps.getValue = getValue
+
+        await runWith([`${uid}/FIELD/birthDate > BIRTH_DATE`])
+
+        expect(mockLogger.setOutput).toHaveBeenCalledWith('BIRTH_DATE', '946684800000')
     })
 
     test('FIELD store updates the standard field', async () => {

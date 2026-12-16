@@ -12,8 +12,6 @@ It supplies runtime exports only, not TypeScript type declarations.
 - The modern named runtime exports remain available.
 - `defaults()` returns a callable function with a compatible `Minimatch` constructor.
 - `Minimatch.set` keeps modern matcher objects, strings, and the modern `GLOBSTAR` value.
-- Matcher segments supply `_glob` and `Symbol.match` for legacy `glob@7` scans. They keep their modern type and methods.
-- At optimization levels below `2`, brace expansion rows remain separate. This keeps the row indices that legacy glob uses.
 
 ## makeRe() limits
 

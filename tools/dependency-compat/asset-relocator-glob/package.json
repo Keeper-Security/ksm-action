@@ -1,0 +1,11 @@
+{
+  "name": "@keeper-security/asset-relocator-glob-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Keep the glob interface that the asset relocator uses.",
+  "license": "MIT",
+  "main": "index.cjs",
+  "dependencies": {
+    "glob-modern": "npm:glob@14.0.7"
+  }
+}

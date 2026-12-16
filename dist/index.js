@@ -286,7 +286,8 @@ const parseSecretsInputs = (inputs) => {
         try {
             const parsedNotation = (0, secrets_manager_core_1.parseNotation)(notation);
             uid = parsedNotation[1].text ? parsedNotation[1].text[0] : '';
-            selector = parsedNotation[2].text ? parsedNotation[2].text[0] : '';
+            // Lowercase the selector only. The notation keeps its case because field types such as birthDate are case-sensitive.
+            selector = parsedNotation[2].text ? parsedNotation[2].text[0].toLowerCase() : '';
         }
         catch (error) {
             // parseNotation error messages contain no input text. Do not add the input line or notation here.

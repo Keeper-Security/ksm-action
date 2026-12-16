@@ -24,6 +24,15 @@ An NSF folder must hold at least one record before the action can create a recor
 
 If the folder is read-only, the action fails with a permission error that says the folder is not editable.
 
+## `secrets` input syntax
+
+- The record part of the notation is the record UID or title.
+- If you use text from another source in the record part, put a backslash (`\`) before each slash (`/`) and backslash in that text.
+  Do not escape the slashes in `keeper://` or the slashes between the parts of the notation.
+- Do not use `<` in a label or file name in the notation.
+- Use `>` in a label or file name in the notation only in retrieve lines.
+- Do not put untrusted text in a label or file name in the notation.
+
 ## Get Started
 
 - See our [official documentation page](https://docs.keeper.io/en/keeperpam/secrets-manager/integrations/github-actions) for GitHub Actions

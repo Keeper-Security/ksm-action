@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0]
+
+### Changed
+- Updated `@keeper-security/secrets-manager-core` to 18.0.0 and rebuilt the action. Workflow inputs do not change. Workflows that use `@v1` stay on version 1.4.1.
+- Records in NSF folders that are shared directly to the application now work with retrieve, store, `create-if-missing`, and file upload and download. Each NSF folder needs its own share.
+- `create-if-missing` now sends one extra request, filtered to the target folder, before it creates a record. If that request does not list the folder, the step fails before any create request. This applies to a classic subfolder UID, to an NSF folder that has no record, and to an NSF folder that is not shared directly to the application.
+- Log lines for a skipped record name the record UID and the error class. They show message text only for errors that the SDK creates.
+
 ## [1.4.1]
 
 ### Changed

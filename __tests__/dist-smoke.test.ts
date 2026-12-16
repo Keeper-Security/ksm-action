@@ -11,7 +11,7 @@ const RESULT_PREFIX = 'DIST_SMOKE_RESULT '
 const RECORD_UID = 'AAAAAAAAAAAAAAAAAAAAAA'
 const FILE_UID = 'BBBBBBBBBBBBBBBBBBBBBB'
 const ATTACHMENT = [0, 255, 1, 128, 10, 13, 42]
-const SYNTHETIC_VALUES = ['synthetic-login', 'synthetic-password', 'synthetic-updated-login']
+const SYNTHETIC_VALUES = ['Synthetic record', 'synthetic-login', 'synthetic-password', 'synthetic-updated-login']
 const STEP_FILE_VARIABLES = ['GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY']
 
 type ScenarioResult = {
@@ -74,10 +74,14 @@ describe('Shipped bundle smoke test', () => {
             expect({name, failed: scenario.failed, errors: scenario.errors}).toEqual({name, failed: [], errors: []})
         }
 
-        const {output, environment, relativeFile, attachment, store} = result.scenarios
+        const {output, titleOutput, environment, relativeFile, attachment, store} = result.scenarios
         expect(output.outputs).toEqual({PASSWORD: 'synthetic-password'})
         expect(output.masked).toContain('synthetic-password')
         expect(output.calls).toEqual([getSecretsCall])
+
+        expect(titleOutput.outputs).toEqual({'metadata/field/report<2': 'Synthetic record'})
+        expect(titleOutput.masked).toContain('Synthetic record')
+        expect(titleOutput.calls).toEqual([getSecretsCall])
 
         expect(environment.environment).toEqual({SMOKE_LOGIN: 'synthetic-login'})
         expect(environment.masked).toContain('synthetic-login')

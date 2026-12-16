@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs (KSM-1797).
+- Fixed parsing of `secrets` lines (KSM-1861).
 
 ## [1.4.1]
 

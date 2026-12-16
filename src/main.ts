@@ -250,28 +250,23 @@ export function serializeValue(value: unknown): string {
 }
 
 const parseInput = (text: string): [string, string, OperationType] => {
-    // Scan notation sections before the input value.
-    const selectorRe = /\/(?:field|file|custom_field)\//gi
-    let lastSelectorEnd = -1
-    let operatorIndex = -1
-    let selectorExec: RegExpExecArray | null
-    while ((selectorExec = selectorRe.exec(text)) !== null) {
-        if (operatorIndex < 0) {
-            const selectorEnd = selectorExec.index + selectorExec[0].length
-            const opOffset = text.substring(selectorEnd).search(/[<>]/)
-            if (opOffset < 0) break
-            operatorIndex = selectorEnd + opOffset
-        }
-        if (selectorExec.index > operatorIndex) break
-        lastSelectorEnd = selectorExec.index + selectorExec[0].length
+    const prefix = 'keeper://'
+    let recordEnd = text.slice(0, prefix.length).toLowerCase() === prefix ? prefix.length : 0
+    // Find the first unescaped slash after the prefix.
+    while (recordEnd < text.length && text[recordEnd] !== '/') {
+        recordEnd += text[recordEnd] === '\\' ? 2 : 1
     }
-    if (lastSelectorEnd >= 0 && text[operatorIndex] === '<') {
+
+    // Only the selector after the record part can start a store. Its first operator must be <.
+    const storeMatch = /^\/(?:field|custom_field|file)\/[^<>]*</i.exec(text.slice(recordEnd))
+    if (storeMatch) {
+        const operatorIndex = recordEnd + storeMatch[0].length - 1
         const notation = text.substring(0, operatorIndex).trimEnd()
         const source = stripQuotes(text.substring(operatorIndex + 1).trim())
         return [notation, source, OperationType.store]
     }
 
-    // Check for retrieve operation (>)
+    // Use the last > for a retrieve.
     const retrieveIndex = text.lastIndexOf('>')
     if (retrieveIndex > 0) {
         const notation = text.substring(0, retrieveIndex).trim()

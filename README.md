@@ -24,15 +24,26 @@ An NSF folder must hold at least one record before the action can create a recor
 
 If the folder is read-only, the action fails with a permission error that says the folder is not editable.
 
+## `secrets` input syntax
+
+- The record part of the notation is the record UID or title.
+- If you use text from another source in the record part, put a backslash (`\`) before each slash (`/`) and backslash in that text.
+  Do not escape the slashes in `keeper://` or the slashes between the parts of the notation.
+- Do not use `<` in a label or file name in the notation.
+- Use `>` in a label or file name in the notation only in retrieve lines.
+- Do not put untrusted text in a label or file name in the notation.
+
 ## Store operations
 
-The action reports failed store operations and fails the step unless `fail-on-store-error` is `false`.
+The action reports each failed store operation.
+If a store operation fails, the step fails unless `fail-on-store-error` is `false`.
 For an existing record, the action can store valid fields even if another field fails validation.
 
-To create a record with `create-if-missing`, all field operations for that record must pass validation.
+With `create-if-missing`, the action creates a record only if all field operations for that record pass validation.
 Upload files in a separate step after the record exists.
 
-For `date`, `birthDate`, and `expirationDate`, use an ISO 8601 calendar date such as `2024-01-15` or a date-time value such as `2000-12-31T23:59:59Z`.
+For `date`, `birthDate`, and `expirationDate`, use ISO 8601 values.
+For example, use the date `2024-01-15` or the date-time value `2000-12-31T23:59:59Z`.
 
 ## Get Started
 

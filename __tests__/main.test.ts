@@ -137,14 +137,12 @@ describe('Original Tests - Backward Compatibility', () => {
     })
 
     test('Record Title and Destination splitting OK', () => {
-        const parsedInputs = parseSecretsInputs([
-            `Title w\/ special chars > and delims/field/a b>>ab`,
-            `Title w\/ special chars > and delims/field/a b> >ab`,
-            `Title w\/ special chars > and delims/field/a b>  >  ab`
-        ])
+        const notation = String.raw`Title w\/ special chars > and delims/field/a b>`
+        const parsedInputs = parseSecretsInputs([`${notation}>ab`, `${notation} >ab`, `${notation}  >  ab`])
 
-        parsedInputs.forEach((parsedInput, index) => {
-            expect(parsedInput.notation).toBe(`Title w\/ special chars > and delims/field/a b>`)
+        expect(parsedInputs).toHaveLength(3)
+        parsedInputs.forEach(parsedInput => {
+            expect(parsedInput.notation).toBe(notation)
             expect(parsedInput.destination).toBe('ab')
             expect(parsedInput.destinationType).toBe(0)
         })

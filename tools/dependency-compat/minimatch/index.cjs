@@ -6,34 +6,7 @@ function matchResult(value) {
     return Object.assign([value], {index: 0, input: value})
 }
 
-function legacyPart(part) {
-    if (part && typeof part === 'object' && typeof part.test === 'function' && typeof part.pattern === 'string' && !Object.hasOwn(part, Symbol.match)) {
-        // glob 7 needs _glob and String.match() on each pattern segment.
-        Object.defineProperties(part, {
-            _glob: {value: part.pattern},
-            [Symbol.match]: {
-                value(value) {
-                    const input = String(value)
-                    return this.test(input) ? matchResult(input) : null
-                }
-            }
-        })
-    }
-    return part
-}
-
 class Minimatch extends modern.Minimatch {
-    parse(pattern) {
-        return legacyPart(super.parse(pattern))
-    }
-
-    mergeRows() {
-        // Legacy glob indexes globSet and set with the same row number.
-        if ((this.options.optimizationLevel ?? 1) >= 2) {
-            super.mergeRows()
-        }
-    }
-
     makeRe() {
         if (this.comment) {
             return false

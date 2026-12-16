@@ -1,18 +1,15 @@
 import {afterEach, beforeEach, describe, expect, test} from '@jest/globals'
 import {execFileSync} from 'child_process'
-import {Dirent, PathLike, mkdirSync, mkdtempSync, readFileSync, readdir, rmSync, writeFileSync} from 'fs'
+import {Dirent, PathLike, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir, rmSync, writeFileSync} from 'fs'
 import {createRequire} from 'module'
 import {tmpdir} from 'os'
 import * as path from 'path'
 
 type MatchResult = RegExpMatchArray | null
 type PatternMatcher = {test: (value: string) => boolean; exec: (value: string) => MatchResult; [Symbol.match]: (value: string) => MatchResult}
-type PatternPart = string | symbol | {_glob: string; pattern: string; test: (value: string) => boolean; [Symbol.match]: (value: string) => MatchResult}
 type MatchOptions = {dot?: boolean; nocase?: boolean; nonull?: boolean; matchBase?: boolean; nocomment?: boolean}
 type Matcher = {
-    set: PatternPart[][]
     match: (value: string) => boolean
-    parse: (pattern: string) => PatternPart
     makeRe: () => PatternMatcher | false
 }
 type MatchConstructor = {
@@ -35,24 +32,20 @@ type MergeApi = {
     all: (values: unknown, options?: unknown) => Record<PropertyKey, unknown>
 }
 type ReadDirectory = (directory: PathLike, options: {withFileTypes: true}, callback: (error: NodeJS.ErrnoException | null, entries: Dirent[]) => void) => void
+type GlobApi = {
+    glob: (pattern: string, options: {cwd: string; nodir?: boolean; signal?: AbortSignal; fs?: {readdir: ReadDirectory}}) => Promise<string[]>
+    globSync: (pattern: string, options: {cwd: string; nodir: boolean; dot?: boolean; ignore?: string[]}) => string[]
+    hasMagic: (pattern: string, options?: {magicalBraces?: boolean}) => boolean
+}
 
 const minimatch = require('minimatch') as MinimatchApi
 const deepmerge = require('deepmerge') as MergeApi
 const requireFromMinimatch = createRequire(require.resolve('minimatch'))
 const modernMinimatch = requireFromMinimatch('minimatch-modern') as MinimatchApi
-const requireFromFlatCache = createRequire(require.resolve('flat-cache'))
-const requireFromLegacyRimraf = createRequire(requireFromFlatCache.resolve('rimraf'))
+const requireFromEslint = createRequire(require.resolve('eslint'))
+const requireFromFileEntryCache = createRequire(requireFromEslint.resolve('file-entry-cache'))
+const requireFromFlatCache = createRequire(requireFromFileEntryCache.resolve('flat-cache'))
 const requireFromJestConfig = createRequire(require.resolve('jest-config'))
-const legacyGlob = requireFromLegacyRimraf('glob') as {
-    (pattern: string, options: {cwd: string; nodir: boolean; dot?: boolean; nonull?: boolean}, callback: (error: Error | null, files: string[]) => void): void
-    sync: (pattern: string, options: {cwd: string; nodir: boolean; dot?: boolean; nonull?: boolean}) => string[]
-}
-const modernGlob = requireFromJestConfig('glob') as {
-    glob: (pattern: string, options: {cwd: string; nodir?: boolean; signal?: AbortSignal; fs?: {readdir: ReadDirectory}}) => Promise<string[]>
-    globSync: (pattern: string, options: {cwd: string; nodir: boolean; ignore?: string[]}) => string[]
-    hasMagic: (pattern: string, options?: {magicalBraces?: boolean}) => boolean
-}
-const rawGlob = requireFromJestConfig('glob/raw') as typeof modernGlob
 const jestConfig = require('jest-config') as {
     mergeConfig: (defaults: Record<string, unknown>, overrides: Record<string, unknown>) => Record<string, unknown>
     readConfig: (argv: Record<string, unknown>, configPath: string) => Promise<{projectConfig: {globals: Record<string, unknown>}}>
@@ -95,7 +88,31 @@ describe('Dependency compatibility', () => {
         expect(require('deepmerge/package.json')).toMatchObject({name: '@keeper-security/deepmerge-compat', version: '1.0.0', license: 'MIT'})
         expect(requireFromDeepmerge('@fastify/deepmerge/package.json')).toMatchObject({name: '@fastify/deepmerge', version: '3.2.4'})
         expect(requireFromJestConfig('glob/package.json')).toMatchObject({name: 'glob', version: '14.0.7'})
-        expect(requireFromLegacyRimraf('glob/package.json')).toMatchObject({name: 'glob', version: '7.2.3'})
+        expect(requireFromFlatCache('rimraf/package.json')).toMatchObject({name: 'rimraf', version: '6.1.3'})
+    })
+
+    test('writes, reloads, and removes the ESLint file cache', () => {
+        const fileEntryCache = requireFromEslint('file-entry-cache') as {
+            createFromFile: (filename: string) => {
+                getFileDescriptor: (filename: string) => {changed: boolean}
+                reconcile: () => void
+                deleteCacheFile: () => void
+            }
+        }
+        const filename = path.join(directory, 'file.ts')
+        const cacheFilename = path.join(directory, '.eslintcache')
+        writeFileSync(filename, '')
+        const cache = fileEntryCache.createFromFile(cacheFilename)
+
+        expect(cache.getFileDescriptor(filename).changed).toBe(true)
+        cache.reconcile()
+        expect(existsSync(cacheFilename)).toBe(true)
+
+        const reloaded = fileEntryCache.createFromFile(cacheFilename)
+        expect(reloaded.getFileDescriptor(filename).changed).toBe(false)
+        reloaded.deleteCacheFile()
+        expect(existsSync(cacheFilename)).toBe(false)
+        expect(existsSync(filename)).toBe(true)
     })
 
     test('keeps the callable minimatch interface and modern named exports', () => {
@@ -182,26 +199,6 @@ describe('Dependency compatibility', () => {
         expect(linter.verify('import value from "./other/file.js"', config, path.join(directory, 'entry.js'))).toEqual([])
     })
 
-    test('keeps the legacy segment interface and modern matcher identity', () => {
-        const matcher = new minimatch.Minimatch('folder/**/*.ts')
-        const part = matcher.set[0][2]
-        const modernPart = new modernMinimatch.Minimatch('*.ts').set[0][0]
-
-        expect(matcher.set[0][0]).toBe('folder')
-        expect(matcher.set[0][1]).toBe(minimatch.GLOBSTAR)
-        expect(typeof part).toBe('object')
-        expect(Object.getPrototypeOf(part)).toBe(Object.getPrototypeOf(modernPart))
-        if (typeof part !== 'object') {
-            throw new Error('Expected a pattern segment')
-        }
-        expect(part._glob).toBe('*.ts')
-        expect(part.test('file.ts')).toBe(true)
-        expect('file.ts'.match(part)).not.toBeNull()
-        expect('file.js'.match(part)).toBeNull()
-        expect('file.ts'.match(matcher.parse('*.ts') as Exclude<PatternPart, string | symbol>)).not.toBeNull()
-        expect(matcher.match('folder/nested/file.ts')).toBe(true)
-    })
-
     test('exports the same callable and constructor interfaces to ESM', () => {
         writeFileSync(path.join(directory, 'file.ts'), '')
         const output = execFileSync(
@@ -252,34 +249,29 @@ describe('Dependency compatibility', () => {
         })
     })
 
-    test('supports real legacy glob sync and callback scans', async () => {
+    test.each(['glob', 'glob/raw'])('scans files with %s', async packageName => {
+        const scanner = requireFromJestConfig(packageName) as GlobApi
         mkdirSync(path.join(directory, 'nested'))
         writeFileSync(path.join(directory, 'root.ts'), '')
         writeFileSync(path.join(directory, '.hidden.ts'), '')
         writeFileSync(path.join(directory, 'nested', 'child.ts'), '')
         writeFileSync(path.join(directory, 'nested', 'ignore.js'), '')
-        const expected = ['nested/child.ts', 'root.ts']
-        const expectedModern = expected.map(file => path.normalize(file))
+        const options = {cwd: directory, nodir: true}
+        const expected = [path.join('nested', 'child.ts'), 'root.ts']
 
-        expect(legacyGlob.sync('**/*.ts', {cwd: directory, nodir: true}).sort()).toEqual(expected)
-        expect(legacyGlob.sync('**/*.{ts,js}', {cwd: directory, nodir: true}).sort()).toEqual(['nested/child.ts', 'nested/ignore.js', 'root.ts'])
-        expect(legacyGlob.sync('missing/*.{ts,js}', {cwd: directory, nodir: true, nonull: true}).sort()).toEqual(['missing/*.js', 'missing/*.ts'])
-        expect(legacyGlob.sync('**/*.ts', {cwd: directory, nodir: true, dot: true}).sort()).toEqual(['.hidden.ts', ...expected])
-        const files = await new Promise<string[]>((resolve, reject) => {
-            legacyGlob('**/*.ts', {cwd: directory, nodir: true}, (error, matches) => (error ? reject(error) : resolve(matches)))
-        })
-        expect(files.sort()).toEqual(expected)
-        expect(modernGlob.globSync('**/*.ts', {cwd: directory, nodir: true}).sort()).toEqual(expectedModern)
-        expect(rawGlob.globSync('**/*.ts', {cwd: directory, nodir: true}).sort()).toEqual(expectedModern)
-        expect(rawGlob.globSync('**/*.ts', {cwd: directory, nodir: true, ignore: ['nested/**']})).toEqual(['root.ts'])
-        expect(rawGlob.hasMagic('*.ts')).toBe(true)
-        expect(rawGlob.hasMagic('file.ts')).toBe(false)
-        expect(rawGlob.hasMagic('file.{ts,js}')).toBe(false)
-        expect(rawGlob.hasMagic('file.{ts,js}', {magicalBraces: true})).toBe(true)
+        expect(scanner.globSync('**/*.ts', options).sort()).toEqual(expected)
+        expect((await scanner.glob('**/*.ts', options)).sort()).toEqual(expected)
+        expect(scanner.globSync('**/*.{ts,js}', options).sort()).toEqual([expected[0], path.join('nested', 'ignore.js'), 'root.ts'])
+        expect(scanner.globSync('**/*.ts', {...options, dot: true}).sort()).toEqual(['.hidden.ts', ...expected])
+        expect(scanner.globSync('**/*.ts', {...options, ignore: ['nested/**']})).toEqual(['root.ts'])
+        expect(scanner.hasMagic('*.ts')).toBe(true)
+        expect(scanner.hasMagic('file.ts')).toBe(false)
+        expect(scanner.hasMagic('file.{ts,js}')).toBe(false)
+        expect(scanner.hasMagic('file.{ts,js}', {magicalBraces: true})).toBe(true)
     })
 
     test.each(['glob', 'glob/raw'])('stops an in-flight %s scan with the supplied abort reason', async packageName => {
-        const scanner = requireFromJestConfig(packageName) as typeof modernGlob
+        const scanner = requireFromJestConfig(packageName) as GlobApi
         mkdirSync(path.join(directory, 'child'))
         writeFileSync(path.join(directory, 'child', 'file.txt'), '')
         const reads: string[] = []

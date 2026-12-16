@@ -33,6 +33,18 @@ If the folder is read-only, the action fails with a permission error that says t
 - Use `>` in a label or file name in the notation only in retrieve lines.
 - Do not put untrusted text in a label or file name in the notation.
 
+## Store operations
+
+The action reports each failed store operation.
+If a store operation fails, the step fails unless `fail-on-store-error` is `false`.
+For an existing record, the action can store valid fields even if another field fails validation.
+
+With `create-if-missing`, the action creates a record only if all field operations for that record pass validation.
+Upload files in a separate step after the record exists.
+
+For `date`, `birthDate`, and `expirationDate`, use ISO 8601 values.
+For example, use the date `2024-01-15` or the date-time value `2000-12-31T23:59:59Z`.
+
 ## Get Started
 
 - See our [official documentation page](https://docs.keeper.io/en/keeperpam/secrets-manager/integrations/github-actions) for GitHub Actions

@@ -986,6 +986,7 @@ describe('Create Record (create-if-missing)', () => {
             return false
         })
         mockLogger.getInput = jest.fn((name: string) => {
+            if (name === 'keeper-secret-config') return 'eyJ0ZXN0IjogdHJ1ZX0='
             if (name === 'folder-uid') return 'FOLDER_ABC123'
             if (name === 'new-record-type') return 'login'
             return ''
@@ -1014,6 +1015,68 @@ describe('Create Record (create-if-missing)', () => {
         expect(createCalls[0].args[1].fields[0].type).toBe('password')
         expect(createCalls[0].args[1].fields[0].value[0]).toBe('new-password-123')
         expect(mockLogger.info).toHaveBeenCalledWith(expect.stringContaining('Created new record'))
+    })
+
+    test('Creates one record with all standard and custom fields', async () => {
+        mockLogger.getMultilineInput = jest.fn(() => [
+            'NewRecord/field/login < example-user',
+            'NewRecord/field/password < example-password',
+            'NewRecord/custom_field/text < example-text',
+            'NewRecord/field/notes < ""'
+        ])
+
+        await action.run()
+
+        const createCalls = mockOps.callLog.filter(c => c.method === 'createSecret')
+        expect(createCalls).toHaveLength(1)
+        expect(createCalls[0].args).toEqual([
+            'FOLDER_ABC123',
+            {
+                title: 'NewRecord',
+                type: 'login',
+                fields: [
+                    {type: 'login', value: ['example-user']},
+                    {type: 'password', value: ['example-password']}
+                ],
+                custom: [{type: 'text', value: ['example-text']}]
+            }
+        ])
+        expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('Skipping empty value for NewRecord/field/notes'))
+        expect(mockLogger.info).toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
+        expect(mockLogger.setFailed).not.toHaveBeenCalled()
+    })
+
+    test.each([
+        ['oneTimeCode', 'example-code', "Field type 'oneTimeCode' is protected"],
+        ['phone', 'example-phone', "Field type 'phone' is not a recognized KSM field type"],
+        ['unrecognized', 'example-text', "Field type 'unrecognized' is not a recognized KSM field type"],
+        ['email', 'example-email', 'Invalid email format'],
+        ['notes', 'x'.repeat(10001), 'Value exceeds maximum length of 10000 characters']
+    ])('Does not create a record if the %s field fails validation', async (fieldType, value, message) => {
+        const notation = `NewRecord/field/${fieldType}`
+        mockLogger.getMultilineInput = jest.fn(() => ['NewRecord/field/login < example-user', `${notation} < ${value}`])
+
+        await action.run()
+
+        expect(mockOps.callLog.map(c => c.method)).toEqual(['getSecrets'])
+        const errorLines = mockLogger.error.mock.calls.flat().join('\n')
+        expect(errorLines).toContain(notation)
+        expect(errorLines).toContain(message)
+        expect(errorLines).not.toContain(value)
+        expect(mockLogger.setFailed).toHaveBeenCalledTimes(1)
+        expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
+    })
+
+    test('Does not create a record when the group includes a file upload', async () => {
+        const notation = 'NewRecord/file/example.txt'
+        mockLogger.getMultilineInput = jest.fn(() => ['NewRecord/field/login < example-user', `${notation} < local-example.txt`])
+
+        await action.run()
+
+        expect(mockOps.callLog.map(c => c.method)).toEqual(['getSecrets'])
+        expect(mockLogger.error.mock.calls.flat().join('\n')).toContain(notation)
+        expect(mockLogger.setFailed).toHaveBeenCalledTimes(1)
+        expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
     })
 
     test('Throws when create-if-missing is true but folder-uid is missing', async () => {
@@ -1261,13 +1324,15 @@ describe('Allow Empty Values Flag', () => {
 describe('End-to-End run() with Store Operations', () => {
     let mockOps: MockKsmOperations
     let mockLogger: any
+    const uid = 'BediNKCMG21ztm5xGYgNww'
 
     beforeEach(() => {
         mockOps = new MockKsmOperations()
         mockLogger = createTestLogger()
+        mockLogger.getInput = jest.fn((name: string) => (name === 'keeper-secret-config' ? 'eyJ0ZXN0IjogdHJ1ZX0=' : ''))
 
-        mockOps.mockRecords.set('BediNKCMG21ztm5xGYgNww', {
-            recordUid: 'BediNKCMG21ztm5xGYgNww',
+        mockOps.mockRecords.set(uid, {
+            recordUid: uid,
             data: {
                 fields: [
                     {type: 'login', value: ['admin@example.com']},
@@ -1362,6 +1427,77 @@ describe('End-to-End run() with Store Operations', () => {
         // Should report error but NOT fail the action
         expect(mockLogger.error).toHaveBeenCalled()
         expect(mockLogger.setFailed).not.toHaveBeenCalled()
+    })
+
+    test.each([true, false])('Stores valid fields and reports a failed field with fail-on-store-error=%s', async failOnStoreError => {
+        const emailNotation = `${uid}/field/email`
+        const loginNotation = `${uid}/field/login`
+        mockLogger.getMultilineInput = jest.fn(() => [`${emailNotation} < example-email`, `${loginNotation} < example-login`])
+        mockLogger.getBooleanInput = jest.fn((name: string) => name === 'fail-on-store-error' && failOnStoreError)
+
+        await new KsmAction(mockOps, mockLogger).run()
+
+        expect(mockOps.callLog.map(c => c.method)).toEqual(['getSecrets', 'updateSecret'])
+        const fields = mockOps.mockRecords.get(uid).data.fields
+        expect(fields).toContainEqual({type: 'login', value: ['example-login']})
+        expect(fields.some((field: {type: string}) => field.type === 'email')).toBe(false)
+
+        const errorLines = mockLogger.error.mock.calls.flat().join('\n')
+        expect(errorLines).toContain(emailNotation)
+        expect(errorLines).toContain("Invalid value for field 'email': Invalid email format")
+        expect(errorLines).toContain('1 store operation(s) failed')
+        expect(errorLines).not.toContain('example-email')
+        expect(mockLogger.info).toHaveBeenCalledWith(expect.stringContaining(`Successfully stored value to ${loginNotation}`))
+        expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
+        if (failOnStoreError) {
+            expect(mockLogger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed')
+        } else {
+            expect(mockLogger.setFailed).not.toHaveBeenCalled()
+        }
+    })
+
+    test('Reports each failed field when no field update succeeds', async () => {
+        mockLogger.getMultilineInput = jest.fn(() => [`${uid}/field/email < example-email`, `${uid}/field/checkbox < maybe`])
+
+        await new KsmAction(mockOps, mockLogger).run()
+
+        expect(mockOps.callLog.map(c => c.method)).toEqual(['getSecrets'])
+        const errorLines = mockLogger.error.mock.calls.flat().join('\n')
+        expect(errorLines).toContain(`${uid}/field/email`)
+        expect(errorLines).toContain(`${uid}/field/checkbox`)
+        expect(errorLines).toContain(`Operation 1: All field updates failed for record ${uid}`)
+        expect(mockLogger.setFailed).toHaveBeenCalledWith('2 store operation(s) failed')
+        expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
+    })
+
+    test('Reports the original validation error when one field update fails', async () => {
+        mockLogger.getMultilineInput = jest.fn(() => [`${uid}/field/email < example-email`])
+
+        await new KsmAction(mockOps, mockLogger).run()
+
+        expect(mockOps.callLog.map(c => c.method)).toEqual(['getSecrets'])
+        expect(mockLogger.error).toHaveBeenCalledWith(expect.stringContaining("Operation 1: Invalid value for field 'email': Invalid email format"))
+        expect(mockLogger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed')
+    })
+
+    test('Counts a failed field once when the update retries', async () => {
+        mockLogger.getMultilineInput = jest.fn(() => [`${uid}/field/email < example-email`, `${uid}/field/login < example-login`])
+        const update = mockOps.updateSecret.bind(mockOps)
+        mockOps.updateSecret = jest.fn(update).mockRejectedValueOnce(new Error('Record out of sync'))
+
+        jest.useFakeTimers()
+        try {
+            const run = new KsmAction(mockOps, mockLogger).run()
+            await jest.runAllTimersAsync()
+            await run
+        } finally {
+            jest.useRealTimers()
+        }
+
+        expect(mockOps.updateSecret).toHaveBeenCalledTimes(2)
+        expect(mockLogger.warning).toHaveBeenCalledWith(expect.stringContaining('Record out of sync, retrying'))
+        expect(mockLogger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed')
+        expect(mockLogger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
     })
 
     test('Multiple store ops on same record use 1 fetch + 1 update [performance bug proof]', async () => {

@@ -102,6 +102,17 @@ const resetError = (code: string, message = `read ${code}`): Error => Object.ass
 
 const storeInput = (uid: string, notation: string): any => ({uid, selector: 'field', notation, destination: 'new-password', operationType: 1, destinationType: 3})
 
+async function runWithFakeTimers(action: KsmAction): Promise<void> {
+    jest.useFakeTimers()
+    try {
+        const run = action.run()
+        await jest.runAllTimersAsync()
+        await run
+    } finally {
+        jest.useRealTimers()
+    }
+}
+
 describe('Outcome unknown after a write that lost its reply', () => {
     let ops: FakeKsmOperations
     let logger: any
@@ -135,6 +146,28 @@ describe('Outcome unknown after a write that lost its reply', () => {
         expect(lines.join('\n')).not.toContain('restored its local copy')
         expect(lines.join('\n')).not.toContain('Unexpected error storing')
         expect(logger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed (1 with unknown outcome)')
+    })
+
+    test('A grouped update reports only the fields it sent as unknown', async () => {
+        ops.records.set(RECORD_UID, loginRecord(RECORD_UID))
+        ops.updateFailures.set(RECORD_UID, [new Error(TIMEOUT_UPDATE)])
+        const login = `${RECORD_UID}/field/login`
+        const email = `${RECORD_UID}/field/email`
+        const password = `${RECORD_UID}/field/password`
+        logger.getMultilineInput = jest.fn(() => [`${login} < example-user`, `${email} < example-email`, `${password} < example-password`])
+
+        await new KsmAction(ops, logger).run()
+
+        expect(ops.calls).toEqual(['getSecrets', 'updateSecret'])
+        const lines = errorLines(logger).join('\n')
+        expect(lines).toContain("Invalid value for field 'email': Invalid email format")
+        expect(lines).toContain(`Store inputs: ${email}`)
+        expect(lines).toContain(`Outcome unknown for update of record ${RECORD_UID}`)
+        expect(lines).toContain(`Store inputs: ${login}, ${password}`)
+        expect(lines).toContain('3 store operation(s) failed (2 with unknown outcome)')
+        expect(logger.setFailed).toHaveBeenCalledWith('3 store operation(s) failed (2 with unknown outcome)')
+        expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('Successfully stored value'))
+        expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
     })
 
     test('create timeout: names the title and the folder, and warns about a second record', async () => {
@@ -209,6 +242,27 @@ describe('Outcome unknown after a write that lost its reply', () => {
             expect(message).toContain('The action stops after a failed upload. It does not apply later changes for this record.')
             expect(message).not.toContain('other changes')
             expect(message).not.toContain('did not apply')
+        })
+
+        test('Retries field updates with the original value and no second upload', async () => {
+            ops.records.set(RECORD_UID, loginRecord(RECORD_UID))
+            ops.updateFailures.set(RECORD_UID, [new Error('Record out of sync')])
+            const password = `${RECORD_UID}/field/password`
+            const valueSource = path.join(workspace, 'second.txt')
+            logger.getMultilineInput = jest.fn(() => [`${RECORD_UID}/file/first.txt < file:${path.join(workspace, 'first.txt')}`, `${password} < file:${valueSource}`])
+            const update = ops.updateSecret.bind(ops)
+            ops.updateSecret = jest.fn(update).mockImplementationOnce(async (options, record) => {
+                fs.unlinkSync(valueSource)
+                await update(options, record)
+            })
+
+            await runWithFakeTimers(new KsmAction(ops, logger))
+
+            expect(ops.calls).toEqual(['getSecrets', 'uploadFile', 'updateSecret', 'getSecrets', 'updateSecret'])
+            expect(ops.records.get(RECORD_UID).data.fields).toContainEqual({type: 'password', value: ['second content']})
+            expect(logger.warning).toHaveBeenCalledWith(expect.stringContaining('Record out of sync, retrying'))
+            expect(logger.info).toHaveBeenCalledWith(expect.stringContaining(`Successfully stored value to ${password}`))
+            expect(logger.setFailed).not.toHaveBeenCalled()
         })
     })
 
@@ -305,6 +359,24 @@ describe('Outcome unknown after a write that lost its reply', () => {
 
         expect(ops.calls.filter(call => call === 'updateSecret')).toHaveLength(2)
         expect(logger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed (1 with unknown outcome)')
+    })
+
+    test('Does not create a record if the record disappears during an update retry', async () => {
+        enableCreate()
+        ops.records.set(RECORD_UID, loginRecord(RECORD_UID))
+        ops.updateSecret = jest.fn(async () => {
+            ops.calls.push('updateSecret')
+            ops.records.delete(RECORD_UID)
+            throw new Error('Record out of sync')
+        })
+        logger.getMultilineInput = jest.fn(() => [`${RECORD_UID}/field/password < example-password`])
+
+        await runWithFakeTimers(new KsmAction(ops, logger))
+
+        expect(ops.calls).toEqual(['getSecrets', 'updateSecret', 'getSecrets'])
+        expect(errorLines(logger)).toContain(`Operation 1: Record ${RECORD_UID} not found during update retry`)
+        expect(logger.setFailed).toHaveBeenCalledWith('1 store operation(s) failed')
+        expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('All store operations completed successfully'))
     })
 
     test('the thrown error has the unknown outcome type and keeps the SDK text', async () => {

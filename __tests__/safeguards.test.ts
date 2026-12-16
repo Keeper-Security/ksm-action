@@ -106,16 +106,46 @@ describe('Safeguards', () => {
             }
         })
 
-        it('should validate date fields', () => {
-            const valid = validateFieldValue('date', '2024-01-15')
-            expect(valid.valid).toBe(true)
+        describe.each(['date', 'birthDate', 'expirationDate'])('%s', fieldType => {
+            it.each([
+                '2024-01-15',
+                '2000-02-29',
+                '2000-12-31T23:59:59Z',
+                '2024-02-29T12:34',
+                '2024-03-10T02:15',
+                '2024-02-29T23:59:59.1234-05:30',
+                '2024-02-29T00:00+0530',
+                '2024-02-29T24:00Z'
+            ])('accepts %s', value => {
+                expect(validateFieldValue(fieldType, value)).toEqual({valid: true, errors: [], warnings: []})
+            })
 
-            const validISO = validateFieldValue('birthDate', '2000-12-31T23:59:59Z')
-            expect(validISO.valid).toBe(true)
+            it.each([
+                '1',
+                'foo 2',
+                'not a date 12',
+                '2024-01',
+                '2024-13-45',
+                '2024-01-00',
+                '2024-02-30',
+                '2024-02-30T10:00:00+01:00',
+                '1900-02-29',
+                '2024-04-31',
+                '2024-01-15 12:00:00Z',
+                '2024-01-15T24:00:01Z',
+                '2024-01-15T24:00:00.0001Z',
+                '2024-01-15T12:60Z',
+                '2024-01-15T12:00+24:00',
+                '2024-01-15T12:00+00:60',
+                '2024-01-15\n',
+                '2024-01-15T12:00Z\n'
+            ])('rejects %p', value => {
+                expect(validateFieldValue(fieldType, value)).toEqual({valid: false, errors: ['Invalid date format. Expected ISO 8601 format'], warnings: []})
+            })
 
-            const invalid = validateFieldValue('expirationDate', 'not a date')
-            expect(invalid.valid).toBe(false)
-            expect(invalid.errors[0]).toContain('Invalid date format')
+            it('accepts an empty value', () => {
+                expect(validateFieldValue(fieldType, '')).toEqual({valid: true, errors: [], warnings: []})
+            })
         })
 
         it('should warn about weak passwords', () => {

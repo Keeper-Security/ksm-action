@@ -1,4 +1,5 @@
 import {expect, test, describe, beforeEach, afterEach, jest} from '@jest/globals'
+import {getValue} from '@keeper-security/secrets-manager-core'
 import {getRecordUids, parseSecretsInputs, KsmAction, KsmActionError, KsmErrorType, IKsmOperations, createRunner, serializeValue} from '../src/main'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -67,11 +68,13 @@ class MockKsmOperations implements IKsmOperations {
         const record = this.mockRecords.get(uid)
         if (!record) throw new Error('Record not found')
 
-        if (parts[1] === 'field' && parts[2]) {
+        // The SDK matches the selector case-insensitively, so the mock does too.
+        const selector = parts[1]?.toLowerCase()
+        if (selector === 'field' && parts[2]) {
             const field = record.data.fields?.find((f: any) => f.type === parts[2])
             return field?.value?.[0] || ''
         }
-        if (parts[1] === 'file') {
+        if (selector === 'file') {
             return {name: parts[2] || 'file.txt', data: new Uint8Array([1, 2, 3])}
         }
         return ''
@@ -278,6 +281,112 @@ describe('Store Operation Parsing', () => {
         expect(parsed[0].notation).toBe('Record1/field/notes')
         expect(parsed[0].destination).toBe('a<b')
         expect(parsed[0].operationType).toBe(1)
+    })
+})
+
+describe('Selector case handling', () => {
+    const uid = 'BediNKCMG21ztm5xGYgNww'
+
+    test.each([
+        [`${uid}/FIELD/password > out`, 'field'],
+        [`${uid}/Field/password < newpass`, 'field'],
+        [`${uid}/Custom_Field/token > out`, 'custom_field'],
+        [`${uid}/CUSTOM_FIELD/token < newtoken`, 'custom_field'],
+        [`${uid}/FILE/report.pdf < ./report.pdf`, 'file'],
+        [`${uid}/File/report.pdf > ./report.pdf`, 'file']
+    ])('selector in "%s" is normalized to "%s"', (line, expectedSelector) => {
+        const [parsed] = parseSecretsInputs([line])
+        expect(parsed.selector).toBe(expectedSelector)
+    })
+
+    test.each([`${uid}/FILE/report.pdf > out`, `${uid}/File/report.pdf > env:OUT`])('uppercase file selector in "%s" downloads to a file', line => {
+        const [parsed] = parseSecretsInputs([line])
+        expect(parsed.destinationType).toBe(2) // DestinationType.file
+    })
+})
+
+describe('Uppercase selector through run()', () => {
+    const uid = 'BediNKCMG21ztm5xGYgNww'
+    let tempDir: string
+    let tmpFile: string
+    let originalWorkspace: string | undefined
+    let mockOps: MockKsmOperations
+    let mockLogger: any
+
+    const runWith = async (lines: string[]) => {
+        mockLogger.getInput = jest.fn((name: string) => (name === 'keeper-secret-config' ? 'eyJ0ZXN0IjogdHJ1ZX0=' : ''))
+        mockLogger.getMultilineInput = jest.fn(() => lines)
+        await new KsmAction(mockOps, mockLogger).run()
+    }
+
+    beforeEach(() => {
+        originalWorkspace = process.env.GITHUB_WORKSPACE
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ksm-action-selector-'))
+        tmpFile = path.join(tempDir, 'selector-case.tmp')
+        process.env.GITHUB_WORKSPACE = tempDir
+        mockOps = new MockKsmOperations()
+        mockLogger = createTestLogger()
+        mockOps.mockRecords.set(uid, {
+            recordUid: uid,
+            data: {
+                fields: [
+                    {type: 'login', value: ['admin@example.com']},
+                    {type: 'notes', value: ['old notes']}
+                ]
+            }
+        })
+    })
+
+    afterEach(() => {
+        if (originalWorkspace === undefined) {
+            delete process.env.GITHUB_WORKSPACE
+        } else {
+            process.env.GITHUB_WORKSPACE = originalWorkspace
+        }
+        fs.rmSync(tempDir, {recursive: true, force: true})
+    })
+
+    test('FILE retrieve to a file: destination downloads the file', async () => {
+        await runWith([`${uid}/FILE/report.txt > file:${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'downloadFile')).toHaveLength(1)
+        expect([...fs.readFileSync(tmpFile)]).toEqual([1, 2, 3])
+    })
+
+    test('File retrieve without a file: prefix downloads instead of printing the file object', async () => {
+        await runWith([`${uid}/File/report.txt > ${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'downloadFile')).toHaveLength(1)
+        expect(mockLogger.setOutput).not.toHaveBeenCalled()
+    })
+
+    test('FIELD retrieve keeps the case of the birthDate field type', async () => {
+        mockOps.mockRecords.set(uid, {
+            recordUid: uid,
+            data: {fields: [{type: 'birthDate', value: [946684800000]}]}
+        })
+        mockOps.getValue = getValue
+
+        await runWith([`${uid}/FIELD/birthDate > BIRTH_DATE`])
+
+        expect(mockLogger.setOutput).toHaveBeenCalledWith('BIRTH_DATE', '946684800000')
+    })
+
+    test('FIELD store updates the standard field', async () => {
+        await runWith([`${uid}/FIELD/notes < updated notes`])
+
+        const record = mockOps.mockRecords.get(uid)
+        expect(record.data.fields.find((f: any) => f.type === 'notes').value[0]).toBe('updated notes')
+        expect(record.data.custom ?? []).toHaveLength(0)
+    })
+
+    test('FILE store whose last part is a field type uploads the file and writes no custom field', async () => {
+        fs.writeFileSync(tmpFile, 'file upload content')
+
+        await runWith([`${uid}/FILE/password < file:${tmpFile}`])
+
+        expect(mockOps.callLog.filter(c => c.method === 'uploadFile')).toHaveLength(1)
+        expect(mockOps.mockRecords.get(uid).data.custom ?? []).toHaveLength(0)
     })
 })
 

@@ -292,7 +292,8 @@ export const parseSecretsInputs = (inputs: string[]): SecretsInput[] => {
         try {
             const parsedNotation = parseNotation(notation)
             uid = parsedNotation[1].text ? parsedNotation[1].text[0] : ''
-            selector = parsedNotation[2].text ? parsedNotation[2].text[0] : ''
+            // Lowercase the selector only. The notation keeps its case because field types such as birthDate are case-sensitive.
+            selector = parsedNotation[2].text ? parsedNotation[2].text[0].toLowerCase() : ''
         } catch (error) {
             // parseNotation error messages contain no input text. Do not add the input line or notation here.
             core.error(`${entry}: ${error instanceof Error ? error.message : 'Failed to parse KSM notation'}`)

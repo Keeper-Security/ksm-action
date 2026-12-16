@@ -24,6 +24,16 @@ An NSF folder must hold at least one record before the action can create a recor
 
 If the folder is read-only, the action fails with a permission error that says the folder is not editable.
 
+## Store operations
+
+The action reports failed store operations and fails the step unless `fail-on-store-error` is `false`.
+For an existing record, the action can store valid fields even if another field fails validation.
+
+To create a record with `create-if-missing`, all field operations for that record must pass validation.
+Upload files in a separate step after the record exists.
+
+For `date`, `birthDate`, and `expirationDate`, use an ISO 8601 calendar date such as `2024-01-15` or a date-time value such as `2000-12-31T23:59:59Z`.
+
 ## Get Started
 
 - See our [official documentation page](https://docs.keeper.io/en/keeperpam/secrets-manager/integrations/github-actions) for GitHub Actions

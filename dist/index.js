@@ -498,7 +498,10 @@ class KsmAction {
         // Return original error if we couldn't enhance it
         return error;
     }
-    updateRecordField(record, input, value) {
+    applyStoreField(data, input, value) {
+        if (input.selector === 'file') {
+            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'File uploads require an existing record. Create the record before you upload the file.');
+        }
         const fieldType = this.extractFieldType(input.notation);
         // Validate field type can be modified
         if (!(0, safeguards_1.canModifyFieldType)(fieldType)) {
@@ -516,21 +519,9 @@ class KsmAction {
             const fieldPath = input.notation.replace(/^[^/]+\//, '');
             this.logger.warning(`[${fieldPath}] ${warning}`);
         }
-        // Get or initialize the fields array
-        const fields = input.selector === 'field' ? record.data.fields : record.data.custom;
-        if (!fields) {
-            if (input.selector === 'field') {
-                record.data.fields = [];
-            }
-            else {
-                record.data.custom = [];
-            }
-        }
-        // Use safe update method
-        const targetFields = input.selector === 'field' ? record.data.fields : record.data.custom;
-        // Allow creation of standard fields like notes, text, etc.
-        const allowCreate = (0, safeguards_1.canCreateFieldType)(fieldType);
-        const result = (0, safeguards_1.safeUpdateField)(targetFields, fieldType, value, allowCreate);
+        const target = input.selector === 'field' ? 'fields' : 'custom';
+        const targetFields = (data[target] || (data[target] = []));
+        const result = (0, safeguards_1.safeUpdateField)(targetFields, fieldType, value, (0, safeguards_1.canCreateFieldType)(fieldType));
         if (!result.success) {
             throw new KsmActionError(KsmErrorType.FIELD_NOT_FOUND, result.error || `Failed to update field '${fieldType}'`);
         }
@@ -578,119 +569,159 @@ class KsmAction {
             }
             catch (error) {
                 handleKsmError(error, 'upload file to', record.recordUid || 'record', this.logger, { recordUid: record.recordUid });
-                throw error;
             }
         });
     }
     storeFieldsForRecord(options_1, ops_1) {
         return __awaiter(this, arguments, void 0, function* (options, ops, retryCount = 0) {
+            var _a, _b;
+            const { failures, groupError, terminalError } = yield this.runStoreGroup(options, ops, retryCount);
+            const error = (_a = terminalError !== null && terminalError !== void 0 ? terminalError : groupError) !== null && _a !== void 0 ? _a : (_b = failures[0]) === null || _b === void 0 ? void 0 : _b.error;
+            if (error)
+                throw error;
+        });
+    }
+    getStoreRecord(options, input) {
+        return __awaiter(this, void 0, void 0, function* () {
             try {
-                // Resolve all source values upfront so masking and empty-value checks happen before any API calls
-                const resolvedOps = [];
-                for (const input of ops) {
-                    const valueToStore = this.resolveSourceValue(input.destination);
-                    if (valueToStore) {
-                        this.logger.setSecret(valueToStore);
-                    }
-                    if (!valueToStore && !this.logger.getBooleanInput('allow-empty-values')) {
-                        this.logger.warning(`Skipping empty value for ${input.notation}`);
-                        continue;
-                    }
-                    resolvedOps.push({ input, value: valueToStore });
-                }
-                if (resolvedOps.length === 0)
+                return (yield this.ksmOps.getSecrets(options, [input.uid])).records[0];
+            }
+            catch (error) {
+                return handleKsmError(error, 'retrieve', input.notation, this.logger);
+            }
+        });
+    }
+    runStoreGroup(options_1, ops_1) {
+        return __awaiter(this, arguments, void 0, function* (options, ops, retryCount = 0) {
+            const pending = new Set(ops);
+            const failures = [];
+            const fail = (inputs, error) => {
+                if (inputs.length === 0)
                     return;
-                const uid = ops[0].uid;
-                // Fetch record once for all ops in this group
-                let secrets;
+                for (const input of inputs)
+                    pending.delete(input);
+                const storeError = error instanceof KsmActionError
+                    ? error
+                    : new KsmActionError(KsmErrorType.NETWORK_ERROR, `Unexpected error storing ${inputs.map(input => input.notation).join(', ')}`, { originalError: error });
+                failures.push({ inputs, error: storeError });
+                return storeError;
+            };
+            const applyFields = (data, fieldOps) => fieldOps.filter(({ input, value }) => {
                 try {
-                    secrets = yield this.ksmOps.getSecrets(options, [uid]);
+                    this.applyStoreField(data, input, value);
+                    return true;
                 }
                 catch (error) {
-                    handleKsmError(error, 'retrieve', ops[0].notation, this.logger);
-                    throw error;
+                    fail([input], error);
+                    return false;
                 }
-                if (secrets.records.length === 0) {
-                    if (this.logger.getBooleanInput('create-if-missing')) {
-                        yield this.createNewRecord(options, resolvedOps[0].input, resolvedOps[0].value);
-                        return;
+            });
+            try {
+                // Mask source values and skip empty values before any API calls.
+                const resolvedOps = [];
+                for (const input of ops) {
+                    try {
+                        const value = this.resolveSourceValue(input.destination);
+                        if (value) {
+                            this.logger.setSecret(value);
+                        }
+                        else if (!this.logger.getBooleanInput('allow-empty-values')) {
+                            this.logger.warning(`Skipping empty value for ${input.notation}`);
+                            pending.delete(input);
+                            continue;
+                        }
+                        resolvedOps.push({ input, value });
                     }
-                    throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found and create-if-missing is false`);
+                    catch (error) {
+                        fail([input], error);
+                    }
                 }
-                const record = secrets.records[0];
+                if (failures.length > 0) {
+                    fail([...pending], new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not store these inputs because it could not resolve a source value for this record.'));
+                    return { failures };
+                }
+                if (resolvedOps.length === 0)
+                    return { failures };
+                const firstInput = resolvedOps[0].input;
+                const uid = firstInput.uid;
+                let record = yield this.getStoreRecord(options, firstInput);
+                if (!record) {
+                    if (!this.logger.getBooleanInput('create-if-missing')) {
+                        throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found and create-if-missing is false`);
+                    }
+                    const newRecord = this.newRecordData(uid);
+                    applyFields(newRecord, resolvedOps);
+                    if (failures.length > 0) {
+                        fail([...pending], new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not create the record because a store operation failed validation.'));
+                        return { failures };
+                    }
+                    yield this.createRecord(options, firstInput, newRecord);
+                    return { failures };
+                }
                 // Check record integrity before modification
                 const integrityCheck = (0, safeguards_1.checkRecordIntegrity)(record);
                 if (!integrityCheck.hasValidStructure) {
                     this.logger.warning(`⚠️ Record structure issues detected: ${integrityCheck.invalidFields.join(', ')}`);
                 }
-                // Handle file uploads (independent per-file API calls, no updateSecret needed)
+                // Stop the remaining operations for this record if a file upload fails.
                 for (const { input } of resolvedOps.filter(op => op.input.selector === 'file')) {
-                    yield this.storeFileToRecord(options, record, input.destination);
-                }
-                // Apply all field updates together, then persist with a single updateSecret call
-                const fieldOps = resolvedOps.filter(op => op.input.selector !== 'file');
-                if (fieldOps.length === 0)
-                    return;
-                const backup = (0, safeguards_1.createRecordBackup)(record);
-                // Apply each field update, isolating per-op validation errors
-                const appliedOps = [];
-                for (const op of fieldOps) {
                     try {
-                        this.updateRecordField(record, op.input, op.value);
-                        appliedOps.push(op);
+                        yield this.storeFileToRecord(options, record, input.destination);
+                        pending.delete(input);
                     }
                     catch (error) {
-                        if (fieldOps.length === 1) {
-                            // Single-op: propagate error directly for backward compatibility
-                            (0, safeguards_1.restoreRecordFromBackup)(record, backup);
-                            throw error;
-                        }
-                        // Multi-op: log per-op error but continue processing remaining ops
-                        if (error instanceof KsmActionError) {
-                            this.logger.error(`❌ ${error.message}`);
-                        }
-                        else {
-                            this.logger.error(`❌ Failed to update ${op.input.notation}: ${error}`);
-                        }
+                        fail([input], error);
+                        fail([...pending], new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not attempt these operations because a file upload failed for this record.'));
+                        return { failures };
                     }
                 }
-                if (appliedOps.length === 0) {
-                    (0, safeguards_1.restoreRecordFromBackup)(record, backup);
-                    throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `All field updates failed for record ${uid}`);
-                }
-                // Verify record integrity after all modifications
-                const postUpdateCheck = (0, safeguards_1.checkRecordIntegrity)(record);
-                if (!postUpdateCheck.hasValidStructure) {
-                    (0, safeguards_1.restoreRecordFromBackup)(record, backup);
-                    throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Record integrity check failed after modification. Changes reverted.`);
-                }
-                // Persist all successful field changes in a single update call
-                try {
-                    yield this.ksmOps.updateSecret(options, record);
+                let fieldOps = resolvedOps.filter(op => op.input.selector !== 'file');
+                if (fieldOps.length === 0)
+                    return { failures };
+                const maxRetries = 2;
+                for (let attempt = retryCount;; attempt++) {
+                    const backup = (0, safeguards_1.createRecordBackup)(record);
+                    const appliedOps = applyFields(record.data, fieldOps);
+                    if (appliedOps.length === 0) {
+                        (0, safeguards_1.restoreRecordFromBackup)(record, backup);
+                        const groupError = failures.length > 1 ? new KsmActionError(KsmErrorType.INVALID_CONFIG, `All field updates failed for record ${uid}`) : undefined;
+                        return { failures, groupError };
+                    }
+                    if (!(0, safeguards_1.checkRecordIntegrity)(record).hasValidStructure) {
+                        (0, safeguards_1.restoreRecordFromBackup)(record, backup);
+                        throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Record integrity check failed after modification. Changes reverted.`);
+                    }
+                    try {
+                        yield this.ksmOps.updateSecret(options, record);
+                    }
+                    catch (error) {
+                        // Restore only the local copy. Keeper can have applied the update.
+                        (0, safeguards_1.restoreRecordFromBackup)(record, backup);
+                        const errorMessage = (error === null || error === void 0 ? void 0 : error.message) || String(error);
+                        const isSyncError = errorMessage.toLowerCase().includes('out of sync');
+                        const input = appliedOps[0].input;
+                        if (!isSyncError || attempt >= maxRetries) {
+                            handleKsmError(error, 'update', input.notation, this.logger, { recordUid: record.recordUid });
+                        }
+                        this.logger.warning(`⚠️ Record out of sync, retrying (attempt ${attempt + 2}/${maxRetries + 1})...`);
+                        yield new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, attempt)));
+                        const refreshedRecord = yield this.getStoreRecord(options, input);
+                        if (!refreshedRecord) {
+                            throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found during update retry`);
+                        }
+                        // Retry only the pending field updates. Reuse their resolved values.
+                        record = refreshedRecord;
+                        fieldOps = appliedOps;
+                        continue;
+                    }
                     for (const { input } of appliedOps) {
                         this.logger.info(`✅ Successfully stored value to ${input.notation}`);
                     }
-                }
-                catch (error) {
-                    const errorMessage = (error === null || error === void 0 ? void 0 : error.message) || String(error);
-                    const isSyncError = errorMessage.toLowerCase().includes('out of sync');
-                    const MAX_RETRIES = 2;
-                    if (isSyncError && retryCount < MAX_RETRIES) {
-                        this.logger.warning(`⚠️ Record out of sync, retrying (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`);
-                        yield new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, retryCount)));
-                        return this.storeFieldsForRecord(options, ops, retryCount + 1);
-                    }
-                    // The restore covers only the copy of the record in memory. Do not log it as a revert: Keeper may have applied the update.
-                    (0, safeguards_1.restoreRecordFromBackup)(record, backup);
-                    handleKsmError(error, 'update', ops[0].notation, this.logger, { recordUid: record.recordUid });
-                    throw error;
+                    return { failures };
                 }
             }
             catch (error) {
-                if (error instanceof KsmActionError) {
-                    throw error;
-                }
-                throw new KsmActionError(KsmErrorType.NETWORK_ERROR, `Unexpected error storing ${ops.map(o => o.notation).join(', ')}`, { originalError: error });
+                return { failures, terminalError: fail([...pending], error) };
             }
         });
     }
@@ -703,29 +734,26 @@ class KsmAction {
     }
     createNewRecord(options, input, value) {
         return __awaiter(this, void 0, void 0, function* () {
+            const newRecord = this.newRecordData(input.uid);
+            this.applyStoreField(newRecord, input, value);
+            yield this.createRecord(options, input, newRecord);
+        });
+    }
+    newRecordData(title) {
+        return { title, type: this.logger.getInput('new-record-type') || 'login', fields: [] };
+    }
+    createRecord(options, input, newRecord) {
+        return __awaiter(this, void 0, void 0, function* () {
             const folderUid = this.logger.getInput('folder-uid');
             if (!folderUid) {
-                throw new Error('folder-uid input required when create-if-missing is enabled');
+                throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'folder-uid input required when create-if-missing is enabled');
             }
-            const fieldType = this.extractFieldType(input.notation);
-            const recordType = this.logger.getInput('new-record-type') || 'login';
-            const newRecord = {
-                title: input.uid,
-                type: recordType,
-                fields: [
-                    {
-                        type: fieldType,
-                        value: [value]
-                    }
-                ]
-            };
             try {
                 const recordUid = yield this.ksmOps.createSecret(options, folderUid, newRecord);
                 this.logger.info(`✅ Created new record: ${input.uid} (UID: ${recordUid})`);
             }
             catch (error) {
                 handleKsmError(error, 'create', input.notation, this.logger, { title: input.uid, folderUid });
-                throw error;
             }
         });
     }
@@ -834,31 +862,28 @@ class KsmAction {
                         group.push(op);
                         groupedByUid.set(op.uid, group);
                     }
-                    // Process different records in parallel; all ops for the same record are batched
-                    // into a single fetch + single update via storeFieldsForRecord
-                    const results = yield Promise.allSettled(Array.from(groupedByUid.values()).map((ops) => __awaiter(this, void 0, void 0, function* () {
-                        yield this.storeFieldsForRecord(options, ops);
-                    })));
-                    // Report results
-                    const failures = results.filter(r => r.status === 'rejected');
+                    // Process different records in parallel. Group the field writes for each record.
+                    const results = yield Promise.all(Array.from(groupedByUid.values(), (ops) => __awaiter(this, void 0, void 0, function* () { return this.runStoreGroup(options, ops); })));
+                    const failures = results.flatMap(result => result.failures);
                     if (failures.length > 0) {
-                        const unknownOutcomes = failures.filter(failure => failure.status === 'rejected' && failure.reason instanceof KsmActionError && failure.reason.type === KsmErrorType.OUTCOME_UNKNOWN).length;
-                        const failureSummary = `${failures.length} store operation(s) failed${unknownOutcomes > 0 ? ` (${unknownOutcomes} with unknown outcome)` : ''}`;
+                        const failedOperations = failures.reduce((count, failure) => count + failure.inputs.length, 0);
+                        const unknownOutcomes = failures.reduce((count, failure) => count + (failure.error.type === KsmErrorType.OUTCOME_UNKNOWN ? failure.inputs.length : 0), 0);
+                        const failureSummary = `${failedOperations} store operation(s) failed${unknownOutcomes > 0 ? ` (${unknownOutcomes} with unknown outcome)` : ''}`;
                         this.logger.error(`❌ ${failureSummary}`);
-                        for (const [index, failure] of failures.entries()) {
-                            if (failure.status === 'rejected') {
-                                const error = failure.reason;
-                                if (error instanceof KsmActionError) {
-                                    if (error.type === KsmErrorType.PERMISSION_DENIED) {
-                                        this.logger.error(`Operation ${index + 1}: Permission denied - ${error.message}`);
-                                    }
-                                    else {
-                                        this.logger.error(`Operation ${index + 1}: ${error.message}`);
-                                    }
+                        let index = 1;
+                        for (const { failures: groupFailures, groupError } of results) {
+                            if (groupError) {
+                                this.logger.error(`Operation ${index}: ${groupError.message}`);
+                            }
+                            for (const { inputs: failedInputs, error } of groupFailures) {
+                                const prefix = error.type === KsmErrorType.PERMISSION_DENIED ? 'Permission denied - ' : '';
+                                const label = groupError ? '   ' : `Operation ${index}: `;
+                                this.logger.error(`${label}${prefix}${error.message}`);
+                                const notation = failedInputs.map(input => input.notation).join(', ');
+                                if (!error.message.includes(notation)) {
+                                    this.logger.error(`   Store inputs: ${notation}`);
                                 }
-                                else {
-                                    this.logger.error(`Operation ${index + 1}: ${error}`);
-                                }
+                                index += failedInputs.length;
                             }
                         }
                         if (this.logger.getBooleanInput('fail-on-store-error')) {
@@ -1234,9 +1259,16 @@ function isValidUrl(url) {
     }
 }
 function isValidDate(date) {
-    // Check ISO 8601 format
-    const d = new Date(date);
-    return !isNaN(d.getTime());
+    const match = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(date);
+    if (!match)
+        return false;
+    const [, day, time, offset] = match;
+    // Check the time without using the runner's time zone.
+    if (time && Number.isNaN(Date.parse(offset ? date : `${date}Z`)))
+        return false;
+    // Check the calendar date without applying the time or offset.
+    const calendarDate = new Date(`${day}T00:00:00Z`);
+    return !Number.isNaN(calendarDate.getTime()) && calendarDate.toISOString().slice(0, 10) === day;
 }
 function getRequiredFieldsForType(recordType) {
     switch (recordType) {

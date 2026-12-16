@@ -10,6 +10,20 @@ Keeper’s GitHub Actions integration lets DevOps and engineering teams securely
 - Set secret credentials as build arguments or environment variables in Github Actions scripts
 - Copy secure files from the Keeper Vault
 
+## Folders
+
+The action works with records in shared folders and in Nested Shared Folders (NSF).
+Share each NSF folder with the Secrets Manager application directly.
+A share on a parent folder does not extend to its child folders.
+
+To create records with `create-if-missing`, set `folder-uid` to the UID of a shared folder or an NSF folder.
+The application needs edit rights on that folder.
+The action creates records at the top level of the folder.
+It does not accept the UID of a subfolder in a shared folder.
+An NSF folder must hold at least one record before the action can create a record in it.
+
+If the folder is read-only, the action fails with a permission error that says the folder is not editable.
+
 ## Get Started
 
 - See our [official documentation page](https://docs.keeper.io/en/keeperpam/secrets-manager/integrations/github-actions) for GitHub Actions

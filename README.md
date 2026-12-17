@@ -47,23 +47,25 @@ For example, use the date `2024-01-15` or the date-time value `2000-12-31T23:59:
 
 ## OIDC authentication
 
-The action can sign in to Keeper with a GitHub OIDC token. The workflow then stores no client key.
-Use a Keeper configuration that was created for OIDC (a federated client). This configuration has no private key.
-The action uses OIDC when the configuration sets `authType` to `oauth`.
-To learn how federated authentication works, see [Federated Identity with OAuth / OIDC](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc).
-To create the client, see [Creating a federated client device](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc/examples-usage#creating-a-federated-client-device).
+The action signs in with a GitHub OIDC token when the Keeper configuration sets `authType` to `oauth`.
+This configuration has an application key but no client private key.
 
-Give the job the `id-token: write` setting. Without it, GitHub does not issue a token and the action stops with an error.
+1. Create the `production` environment in GitHub. Set [deployment protection rules](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments). Allow deployments only from trusted branches or tags.
+2. [Create a federated client in Keeper](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc/examples-usage#creating-a-federated-client-device). For GitHub.com, set the issuer to `https://token.actions.githubusercontent.com`. Set the subject to the exact `sub` claim of the job, including letter case.
+3. Store the federated configuration as the `KSM_OIDC_CONFIG` secret in the `production` environment.
+
+Use a workflow such as this one. Replace `AbCdEf1234567890abcdEf` with the UID of a record that the Keeper application can read.
 
 ```yaml
-permissions:
-  id-token: write
-  contents: read
+name: Read a Keeper secret
+on: workflow_dispatch
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      id-token: write
     steps:
       - uses: Keeper-Security/ksm-action@v2
         with:
@@ -72,21 +74,21 @@ jobs:
             AbCdEf1234567890abcdEf/field/password > env:DB_PASSWORD
 ```
 
-The action asks GitHub for a new token before each request to Keeper. The action masks the token in logs.
-The token audience is `https://<Keeper host from the configuration>`. To use a different audience, set the `oidc-audience` input.
+GitHub requires `id-token: write` to issue a token. If GitHub does not issue a token, the action reports an error.
+A store-only step reports the error but does not fail when `fail-on-store-error` is `false`.
+The action requests a new token before each Keeper API request and masks it in logs.
+The token audience is `https://<Keeper host from the configuration>`.
 
-In Keeper, set the issuer of the client to `https://token.actions.githubusercontent.com`.
-Set the subject to the `sub` claim of the job. Keeper compares the subject exactly, including letter case.
-The format of `sub` depends on the age of the repository:
+GitHub.com uses the immutable [subject format](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims) for repositories created, renamed, or transferred after 2026-07-15.
+Older repositories can opt in to this format.
 
-| Repository | Example `sub` for an environment named `production` |
+| Default subject format | Example `sub` for the `production` environment |
 |---|---|
-| Created before 2026-07-15 and never renamed or transferred | `repo:my-org/my-repo:environment:production` |
-| Created on or after 2026-07-15, or renamed or transferred | `repo:my-org@1234567/my-repo@7654321:environment:production` |
+| Previous | `repo:my-org/my-repo:environment:production` |
+| Immutable | `repo:my-org@1234567/my-repo@7654321:environment:production` |
 
-Use the format that your repository produces. To see the real value, print the claims of a test job with `github/actions-oidc-debugger`.
-A job without an environment has a different `sub`, for example `repo:my-org/my-repo:ref:refs/heads/main`.
-A job that a pull request triggers, and that has no environment, uses `repo:my-org/my-repo:pull_request`.
+Your repository or organization can customize the subject. A job without an environment can also have a different subject.
+Use [`github/actions-oidc-debugger`](https://github.com/github/actions-oidc-debugger) in a test job to check the actual `sub` claim.
 
 ## Get Started
 

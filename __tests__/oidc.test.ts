@@ -1,18 +1,21 @@
-import {beforeEach, describe, expect, jest, test} from '@jest/globals'
+import {afterEach, beforeEach, describe, expect, jest, test} from '@jest/globals'
 import * as core from '@actions/core'
 import type {KeeperRecord, KeeperSecrets} from '@keeper-security/secrets-manager-core'
 import {IKsmOperations, KsmAction} from '../src/main'
 
 const RECORD_UID = 'AAAAAAAAAAAAAAAAAAAAAA'
 const ID_TOKEN = 'synthetic.id.token'
-const OIDC_CONFIG = Buffer.from(
-    JSON.stringify({
-        hostname: 'keepersecurity.com',
-        clientId: 'c3ludGhldGljLWNsaWVudA==',
-        appKey: 'c3ludGhldGljLWFwcA==',
-        authType: 'oauth'
-    })
-).toString('base64')
+
+function oidcConfig(hostname: string): string {
+    return Buffer.from(
+        JSON.stringify({
+            hostname,
+            clientId: 'c3ludGhldGljLWNsaWVudA==',
+            appKey: 'c3ludGhldGljLWFwcA==',
+            authType: 'oauth'
+        })
+    ).toString('base64')
+}
 
 function createRecord(): KeeperRecord {
     return {
@@ -34,7 +37,7 @@ function createOperations(): jest.Mocked<IKsmOperations> {
     }
 }
 
-function createLogger(inputs: Record<string, string> = {}) {
+function createLogger(config = oidcConfig('keepersecurity.com')) {
     return {
         debug: jest.fn(),
         info: jest.fn(),
@@ -45,10 +48,18 @@ function createLogger(inputs: Record<string, string> = {}) {
         exportVariable: jest.fn(),
         setFailed: jest.fn(),
         getIDToken: jest.fn<(audience?: string) => Promise<string>>().mockResolvedValue(ID_TOKEN),
-        getInput: jest.fn((name: string) => (name === 'keeper-secret-config' ? OIDC_CONFIG : (inputs[name] ?? ''))),
+        getInput: jest.fn((name: string) => (name === 'keeper-secret-config' ? config : '')),
         getMultilineInput: jest.fn(() => [`${RECORD_UID}/field/login > LOGIN`]),
         getBooleanInput: jest.fn((_name: string) => false)
     }
+}
+
+function setRunnerOidcSettings(url: string, token: string): void {
+    jest.replaceProperty(process, 'env', {
+        ...process.env,
+        ACTIONS_ID_TOKEN_REQUEST_URL: url,
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: token
+    })
 }
 
 async function runAndGetOptions(logger: ReturnType<typeof createLogger>) {
@@ -63,6 +74,10 @@ describe('OIDC authentication', () => {
 
     beforeEach(() => {
         logger = createLogger()
+    })
+
+    afterEach(() => {
+        jest.restoreAllMocks()
     })
 
     test('a config with authType oauth gets an oidcToken callback and the SDK has not asked for a token yet', async () => {
@@ -80,17 +95,72 @@ describe('OIDC authentication', () => {
         expect(logger.setSecret).toHaveBeenCalledWith(ID_TOKEN)
     })
 
-    test('the oidc-audience input replaces the default audience', async () => {
-        logger = createLogger({'oidc-audience': 'https://example.test/keeper'})
+    test('Uses the Keeper host in the configuration for the audience', async () => {
+        logger = createLogger(oidcConfig('keepersecurity.eu'))
         const options = await runAndGetOptions(logger)
         await (options.oidcToken as () => Promise<string>)()
-        expect(logger.getIDToken).toHaveBeenCalledWith('https://example.test/keeper')
+        expect(logger.getIDToken).toHaveBeenCalledWith('https://keepersecurity.eu')
     })
 
-    test('a missing id-token: write permission produces an error that names the permission', async () => {
-        logger.getIDToken.mockRejectedValue(new Error('Unable to get ACTIONS_ID_TOKEN_REQUEST_URL env variable'))
+    test.each([
+        {setting: 'ACTIONS_ID_TOKEN_REQUEST_URL', url: '', token: 'synthetic-runner-token'},
+        {setting: 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', url: 'https://runner.invalid/oidc', token: ''}
+    ])('Names id-token: write when $setting is missing', async ({setting, url, token}) => {
+        setRunnerOidcSettings(url, token)
+        logger.getIDToken.mockRejectedValue(new Error(`Unable to get ${setting} env variable`))
         const options = await runAndGetOptions(logger)
         await expect((options.oidcToken as () => Promise<string>)()).rejects.toThrow('id-token: write')
+    })
+
+    test('Names the GitHub OIDC service when the runner has the OIDC settings', async () => {
+        setRunnerOidcSettings('https://runner.invalid/oidc', 'synthetic-runner-token')
+        logger.getIDToken.mockRejectedValue(new Error('HTTP 502: synthetic request detail'))
+        const options = await runAndGetOptions(logger)
+
+        const tokenRequest = (options.oidcToken as () => Promise<string>)()
+
+        await expect(tokenRequest).rejects.toThrow('GitHub OIDC service')
+        await expect(tokenRequest).rejects.not.toThrow('id-token: write')
+        await expect(tokenRequest).rejects.not.toThrow('synthetic request detail')
+    })
+
+    test.each([true, false])('Uses fail-on-store-error: %s when a token request fails', async failOnStoreError => {
+        setRunnerOidcSettings('', '')
+        logger.getIDToken.mockRejectedValue(new Error('Unable to get ACTIONS_ID_TOKEN_REQUEST_URL env variable'))
+        logger.getMultilineInput.mockReturnValue([`${RECORD_UID}/field/login < new-value`])
+        logger.getBooleanInput.mockImplementation(name => name === 'fail-on-store-error' && failOnStoreError)
+        const operations = createOperations()
+        operations.getSecrets.mockImplementation(async options => {
+            await (options.oidcToken as () => Promise<string>)()
+            throw new Error('Expected the token request to fail')
+        })
+
+        await new KsmAction(operations, logger as unknown as typeof core).run()
+
+        expect(operations.updateSecret).not.toHaveBeenCalled()
+        expect(logger.setFailed).toHaveBeenCalledTimes(failOnStoreError ? 1 : 0)
+        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('id-token: write'))
+    })
+
+    test('Refreshes the record before a retry when Keeper returns sync_required without a message', async () => {
+        logger.getMultilineInput.mockReturnValue([`${RECORD_UID}/field/login < new-value`])
+        const operations = createOperations()
+        operations.updateSecret.mockRejectedValueOnce(
+            new Error('The server rejected the OIDC request (HTTP 409, sync_required). The SDK sent the token from the oidcToken function.')
+        )
+
+        jest.useFakeTimers()
+        try {
+            const run = new KsmAction(operations, logger as unknown as typeof core).run()
+            await jest.runAllTimersAsync()
+            await run
+        } finally {
+            jest.useRealTimers()
+        }
+
+        expect(operations.getSecrets).toHaveBeenCalledTimes(2)
+        expect(operations.updateSecret).toHaveBeenCalledTimes(2)
+        expect(logger.error).not.toHaveBeenCalled()
     })
 
     test('a token that Keeper rejects is not reported as a folder permission problem', async () => {

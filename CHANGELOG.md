@@ -5,21 +5,21 @@ All notable changes to this project will be documented in this file.
 ## [2.0.0]
 
 ### Added
-- OIDC authentication. When the Keeper configuration sets `authType` to `oauth`, the action signs in with the GitHub ID token of the job. The job needs `id-token: write`.
-  See [OIDC authentication](README.md#oidc-authentication) for setup.
+- KSM-1994 - OIDC authentication. Set `authType` to `oauth` in the Keeper configuration and add `id-token: write` to the job. See [OIDC authentication](README.md#oidc-authentication).
 
 ### Changed
-- Updated `@keeper-security/secrets-manager-core` to 18.1.0 and rebuilt the action. Workflow inputs do not change. Workflows that use `@v1` stay on version 1.4.1.
-- Records in NSF folders that are shared directly to the application now work with retrieve, store, `create-if-missing`, and file upload and download. Each NSF folder needs its own share.
-- `create-if-missing` now sends one extra request, filtered to the target folder, before it creates a record. If that request does not list the folder, the step fails before any create request. This applies to a classic subfolder UID, to an NSF folder that has no record, and to an NSF folder that is not shared directly to the application.
-- Log lines for a skipped record name the record UID and the error class. They show message text only for errors that the SDK creates.
+- KSM-1989 - Updated `@keeper-security/secrets-manager-core` to 18.1.0 and rebuilt the action. Workflows that use `@v1` stay on version 1.4.1.
+- KSM-1990 - Records in directly shared NSF folders now work with retrieve, store, `create-if-missing`, and file upload and download. Each NSF folder needs its own direct share.
+- KSM-1991 - **BREAKING** `create-if-missing` now fails before it creates a record if the target folder is not found. Set `folder-uid` to an editable shared folder, or to a directly shared NSF folder that has at least one record.
+- KSM-1860 - **BREAKING** The step now fails when a store operation fails. Set `fail-on-store-error` to `false` to keep the old behavior.
+- KSM-1860 - **BREAKING** Date fields require ISO 8601 values, and `create-if-missing` validates every field before it creates the record. Upload files in a separate step after the record exists.
 
 ### Fixed
-- Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs (KSM-1797).
-- Fixed parsing of `secrets` lines (KSM-1861).
-- Fixed error reporting for grouped store operations and validation for record creation. Date fields now require ISO 8601 values.
-- Set a `30_000` ms time limit for GitHub ID token requests, including retries.
-- Corrected OIDC error reporting for federated client access and Keeper writes with an unknown outcome.
+- KSM-1797 - Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs.
+- KSM-1861 - Fixed parsing of `secrets` lines.
+- KSM-1860 - Fixed error reporting for grouped store operations.
+- KSM-1994 - GitHub ID token requests now time out after 30 seconds, including retries.
+- KSM-1994 - Corrected OIDC error reporting for federated client access and for Keeper writes with an unknown outcome.
 
 ## [1.4.1]
 

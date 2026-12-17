@@ -495,7 +495,9 @@ export class KsmAction {
     private validateFilePath(filePath: string): string {
         const resolvedPath = path.resolve(filePath)
         const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd()
-        if (!resolvedPath.startsWith(path.resolve(workspaceDir))) {
+        // A plain startsWith also accepts a sibling such as /work/repo-evil for the workspace /work/repo.
+        const relativePath = path.relative(path.resolve(workspaceDir), resolvedPath)
+        if (relativePath === '..' || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
             throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `File path must be within the workspace directory: ${filePath}`)
         }
         return resolvedPath

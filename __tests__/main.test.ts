@@ -729,6 +729,25 @@ describe('File source validation', () => {
         expect(errorThrown.message).toContain('workspace directory')
     })
 
+    test('Rejects file: source in a sibling directory that shares the workspace path prefix', async () => {
+        const siblingDir = path.join(tempDir, 'workspace-evil')
+        fs.mkdirSync(siblingDir)
+        const siblingFile = path.join(siblingDir, 'outside.txt')
+        fs.writeFileSync(siblingFile, 'synthetic-source')
+        mockOps.mockRecords.set('TestUID', {recordUid: 'TestUID', data: {fields: [{type: 'notes', value: ['old']}]}})
+
+        const input = {
+            uid: 'TestUID',
+            selector: 'field',
+            notation: 'TestUID/field/notes',
+            destination: `file:${siblingFile}`,
+            operationType: 1,
+            destinationType: 3
+        }
+
+        await expect(action.storeFieldValue({} as any, input)).rejects.toThrow('workspace directory')
+    })
+
     test('Rejects file upload outside workspace', async () => {
         const record = {
             recordUid: 'TestUID',

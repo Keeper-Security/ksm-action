@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - OIDC authentication. When the Keeper configuration sets `authType` to `oauth`, the action signs in with the GitHub ID token of the job. The job needs `id-token: write`.
+  See [OIDC authentication](README.md#oidc-authentication) for setup.
 
 ### Changed
 - Updated `@keeper-security/secrets-manager-core` to 18.1.0 and rebuilt the action. Workflow inputs do not change. Workflows that use `@v1` stay on version 1.4.1.
@@ -17,6 +18,8 @@ All notable changes to this project will be documented in this file.
 - Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs (KSM-1797).
 - Fixed parsing of `secrets` lines (KSM-1861).
 - Fixed error reporting for grouped store operations and validation for record creation. Date fields now require ISO 8601 values.
+- Set a `30_000` ms time limit for GitHub ID token requests, including retries.
+- Corrected OIDC error reporting for federated client access and Keeper writes with an unknown outcome.
 
 ## [1.4.1]
 

@@ -51,7 +51,11 @@ The action signs in with a GitHub OIDC token when the Keeper configuration sets 
 This configuration has an application key but no client private key.
 
 1. Create the `production` environment in GitHub. Set [deployment protection rules](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments). Allow deployments only from trusted branches or tags.
-2. [Create a federated client in Keeper](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc/examples-usage#creating-a-federated-client-device). For GitHub.com, set the issuer to `https://token.actions.githubusercontent.com`. Set the subject to the exact `sub` claim of the job, including letter case.
+2. [Create a federated client in Keeper](https://docs.keeper.io/keeperpam/secrets-manager/about/federated-identity-with-oauth-oidc/examples-usage#creating-a-federated-client-device).
+   Set the issuer to the exact `iss` value in the job's OIDC token.
+   Set the subject to the exact `sub` value in the token, including letter case.
+   The default GitHub.com issuer is `https://token.actions.githubusercontent.com`.
+   GitHub Enterprise Cloud can [add the enterprise slug](https://docs.github.com/en/enterprise-cloud@latest/actions/reference/security/oidc#customizing-the-issuer-value-for-an-enterprise) to this URL.
 3. Store the federated configuration as the `KSM_OIDC_CONFIG` secret in the `production` environment.
 
 Use a workflow such as this one. Replace `AbCdEf1234567890abcdEf` with the UID of a record that the Keeper application can read.
@@ -88,7 +92,7 @@ Older repositories can opt in to this format.
 | Immutable | `repo:my-org@1234567/my-repo@7654321:environment:production` |
 
 Your repository or organization can customize the subject. A job without an environment can also have a different subject.
-Use [`github/actions-oidc-debugger`](https://github.com/github/actions-oidc-debugger) in a test job to check the actual `sub` claim.
+Use [`github/actions-oidc-debugger`](https://github.com/github/actions-oidc-debugger) in a test job to check the `iss` and `sub` claims.
 
 ## Get Started
 

@@ -1,6 +1,95 @@
 require('./sourcemap-register.js');/******/ (() => { // webpackBootstrap
 /******/ 	var __webpack_modules__ = ({
 
+/***/ 2640
+(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.preserveKsmGatewayStatus = exports.KsmGatewayError = void 0;
+const node_async_hooks_1 = __nccwpck_require__(6698);
+const secrets_manager_core_1 = __nccwpck_require__(9671);
+class KsmGatewayError extends Error {
+    constructor(statusCode, isWriteRequest) {
+        super(`Keeper replied with HTTP ${statusCode}.`);
+        this.statusCode = statusCode;
+        this.isWriteRequest = isWriteRequest;
+        this.name = 'KsmGatewayError';
+    }
+}
+exports.KsmGatewayError = KsmGatewayError;
+const gatewayScope = new node_async_hooks_1.AsyncLocalStorage();
+const transports = new WeakMap();
+// Let the SDK handle server key changes. It checks the first 65536 bytes for a key change.
+const isKeyChange = (data) => {
+    var _a;
+    if (!(data === null || data === void 0 ? void 0 : data.length))
+        return false;
+    try {
+        const body = JSON.parse(Buffer.from(data.subarray(0, 65536)).toString('utf8'));
+        return ((_a = body === null || body === void 0 ? void 0 : body.result_code) !== null && _a !== void 0 ? _a : body === null || body === void 0 ? void 0 : body.error) === 'key';
+    }
+    catch (_b) {
+        return false;
+    }
+};
+const wrapTransport = (sdk) => {
+    const active = transports.get(sdk);
+    if (active)
+        return active;
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const original = sdk.post;
+    const wrapped = (url, request, headers, allowUnverifiedCertificate, timeoutMs) => __awaiter(void 0, void 0, void 0, function* () {
+        var _a, _b;
+        const response = yield original.call(sdk, url, request, headers, allowUnverifiedCertificate, timeoutMs);
+        if (gatewayScope.getStore() && ((_a = headers === null || headers === void 0 ? void 0 : headers.Authorization) === null || _a === void 0 ? void 0 : _a.startsWith('EncryptedBearer '))) {
+            const route = (_b = /\/api\/rest\/sm\/v1\/(get_secret|get_folders|create_secret|update_secret|add_file)$/.exec(url)) === null || _b === void 0 ? void 0 : _b[1];
+            const status = response.statusCode;
+            if (route && (status === 502 || status === 504) && !isKeyChange(response.data)) {
+                // The SDK can report only the response body and omit the status.
+                throw new KsmGatewayError(status, !route.startsWith('get_'));
+            }
+        }
+        return response;
+    });
+    const transport = { original, wrapped, users: 0 };
+    sdk.post = wrapped;
+    transports.set(sdk, transport);
+    return transport;
+};
+const preserveKsmGatewayStatus = (options, operation) => __awaiter(void 0, void 0, void 0, function* () {
+    if (!options.oidcToken || options.queryFunction)
+        return operation();
+    // Do not set queryFunction. It changes how the SDK looks up the target folder on create.
+    const sdk = secrets_manager_core_1.platform;
+    const transport = wrapTransport(sdk);
+    transport.users++;
+    try {
+        return yield gatewayScope.run(true, operation);
+    }
+    finally {
+        if (--transport.users === 0) {
+            if (sdk.post === transport.wrapped)
+                sdk.post = transport.original;
+            transports.delete(sdk);
+        }
+    }
+});
+exports.preserveKsmGatewayStatus = preserveKsmGatewayStatus;
+
+
+/***/ },
+
 /***/ 5868
 (__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -55,7 +144,9 @@ const core = __importStar(__nccwpck_require__(1073));
 const fs = __importStar(__nccwpck_require__(9896));
 const path = __importStar(__nccwpck_require__(6928));
 const secrets_manager_core_1 = __nccwpck_require__(9671);
+const ksmGateway_1 = __nccwpck_require__(2640);
 const safeguards_1 = __nccwpck_require__(6634);
+const oidc_token_1 = __nccwpck_require__(5232);
 var DestinationType;
 (function (DestinationType) {
     DestinationType[DestinationType["output"] = 0] = "output";
@@ -114,12 +205,24 @@ const parseKsmErrorResponse = (message) => {
         return undefined;
     }
 };
+const OIDC_CLIENT_ACCESS_ERRORS = new Set([
+    'Federated authentication is not available',
+    'Federated authentication is only allowed for general clients',
+    'Secrets Manager access is not allowed for this client'
+]);
 const getOidcAuthFailure = (response) => {
     if ((response === null || response === void 0 ? void 0 : response.statusCode) === 403 && response.message === 'Token is invalid') {
         return {
             type: KsmErrorType.INVALID_CONFIG,
             summary: 'Keeper rejected the OIDC token',
             advice: 'Check the issuer, subject and audience for this workflow.'
+        };
+    }
+    if ((response === null || response === void 0 ? void 0 : response.statusCode) === 403 && response.error === 'access_denied' && response.message && OIDC_CLIENT_ACCESS_ERRORS.has(response.message)) {
+        return {
+            type: KsmErrorType.INVALID_CONFIG,
+            summary: 'Keeper denied OIDC access for this client',
+            advice: 'Check the federated client settings with your Keeper administrator.'
         };
     }
     if ((response === null || response === void 0 ? void 0 : response.statusCode) === 500 && response.message === 'Unable to verify token') {
@@ -144,14 +247,15 @@ const oidcUnknownOutcomeCause = (response) => {
         return 'Keeper replied with an unknown server error.';
     }
 };
-// The SDK reports a timeout as a KeeperError that has no timeout class and no outcome field.
-// It reports gateway pages and server error bodies as text.
-// So the action recognizes a failed write that can follow a commit on the Keeper server by the message or the error code.
-// Only a timeout names its request. A timed out read request, such as the read that the SDK makes before a create, says nothing about the write.
-// A reset or an error page during that read is reported too, because the error does not name the request. The report says "may".
+// The SDK reports timeouts, gateway pages, and server error bodies as text.
+// The action also keeps the HTTP status and identifies the request for OIDC gateway errors.
+// A read error that identifies the request does not make the outcome of a write unknown.
+// If the SDK error does not identify the request, report that Keeper may have applied the write.
 // The result is a short sentence for the log, or undefined when the error matches none of these cases.
 // Exported for tests.
 const unknownOutcomeCause = (error) => {
+    if (error instanceof ksmGateway_1.KsmGatewayError)
+        return error.isWriteRequest ? error.message : undefined;
     const rawMessage = error === null || error === void 0 ? void 0 : error.message;
     const message = typeof rawMessage === 'string' ? rawMessage : '';
     const response = parseKsmErrorResponse(message);
@@ -250,17 +354,17 @@ class KsmOperations {
     }
     updateSecret(options, record) {
         return __awaiter(this, void 0, void 0, function* () {
-            return (0, secrets_manager_core_1.updateSecret)(options, record);
+            return (0, ksmGateway_1.preserveKsmGatewayStatus)(options, () => __awaiter(this, void 0, void 0, function* () { return (0, secrets_manager_core_1.updateSecret)(options, record); }));
         });
     }
     createSecret(options, folderUid, recordData) {
         return __awaiter(this, void 0, void 0, function* () {
-            return (0, secrets_manager_core_1.createSecret)(options, folderUid, recordData);
+            return (0, ksmGateway_1.preserveKsmGatewayStatus)(options, () => __awaiter(this, void 0, void 0, function* () { return (0, secrets_manager_core_1.createSecret)(options, folderUid, recordData); }));
         });
     }
     uploadFile(options, record, file) {
         return __awaiter(this, void 0, void 0, function* () {
-            return (0, secrets_manager_core_1.uploadFile)(options, record, file, FILE_TRANSFER_TIMEOUT_MS);
+            return (0, ksmGateway_1.preserveKsmGatewayStatus)(options, () => __awaiter(this, void 0, void 0, function* () { return (0, secrets_manager_core_1.uploadFile)(options, record, file, FILE_TRANSFER_TIMEOUT_MS); }));
         });
     }
     downloadFile(file) {
@@ -890,15 +994,15 @@ class KsmAction {
                     const audience = `https://${hostname}`;
                     // The SDK requests a new token before each request attempt.
                     options.oidcToken = () => __awaiter(this, void 0, void 0, function* () {
+                        const { ACTIONS_ID_TOKEN_REQUEST_URL: requestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken } = process.env;
+                        if (!requestUrl || !requestToken) {
+                            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.');
+                        }
                         let token;
                         try {
-                            token = yield this.logger.getIDToken(audience);
+                            token = yield (0, oidc_token_1.getGitHubIdToken)(requestUrl, requestToken, audience);
                         }
                         catch (_a) {
-                            // Do not log the original error. It can contain request details.
-                            if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL || !process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-                                throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.');
-                            }
                             throw new KsmActionError(KsmErrorType.NETWORK_ERROR, 'Unable to get an ID token from the GitHub OIDC service. Check GitHub Actions status.');
                         }
                         this.logger.setSecret(token);
@@ -1006,6 +1110,113 @@ if (require.main === require.cache[eval('__filename')]) {
     run();
 }
 exports["default"] = run;
+
+
+/***/ },
+
+/***/ 5232
+(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.getGitHubIdToken = getGitHubIdToken;
+const http_client_1 = __nccwpck_require__(5605);
+const promises_1 = __nccwpck_require__(8500);
+const undici_1 = __nccwpck_require__(6405);
+const TOKEN_REQUEST_TIMEOUT_MS = 30000;
+const TOKEN_RESPONSE_MAX_BYTES = 64 * 1024;
+const TOKEN_REQUEST_FAILED = 'Unable to get an ID token from the GitHub OIDC service.';
+const RETRY_STATUS_CODES = new Set([502, 503, 504]);
+const MAX_RETRIES = 10;
+function readBody(response) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        const reader = (_a = response.body) === null || _a === void 0 ? void 0 : _a.getReader();
+        if (!reader)
+            return Buffer.alloc(0);
+        const body = Buffer.alloc(TOKEN_RESPONSE_MAX_BYTES);
+        let bytes = 0;
+        try {
+            for (;;) {
+                const { done, value } = yield reader.read();
+                if (done)
+                    break;
+                if (bytes + value.byteLength > body.length)
+                    throw new Error(TOKEN_REQUEST_FAILED);
+                body.set(value, bytes);
+                bytes += value.byteLength;
+            }
+        }
+        finally {
+            reader.releaseLock();
+        }
+        return body.subarray(0, bytes);
+    });
+}
+function parseIdToken(body) {
+    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    if (!payload || typeof payload !== 'object' || !('value' in payload) || typeof payload.value !== 'string' || !payload.value.trim()) {
+        throw new Error(TOKEN_REQUEST_FAILED);
+    }
+    return payload.value;
+}
+function getGitHubIdToken(requestUrl, requestToken, audience) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        const controller = new AbortController();
+        // Keep the timer active until the action reads the full response body.
+        const deadline = setTimeout(() => controller.abort(), TOKEN_REQUEST_TIMEOUT_MS);
+        let dispatcher;
+        try {
+            const url = new URL(requestUrl);
+            if (url.protocol !== 'https:' || url.username || url.password)
+                throw new Error(TOKEN_REQUEST_FAILED);
+            url.searchParams.set('audience', audience);
+            const client = new http_client_1.HttpClient('actions/oidc-client');
+            dispatcher = client.getAgentDispatcher(url.href);
+            const options = {
+                headers: { accept: 'application/json', authorization: `Bearer ${requestToken}`, 'user-agent': (_a = client.userAgent) !== null && _a !== void 0 ? _a : 'actions/oidc-client' },
+                dispatcher,
+                redirect: 'error',
+                signal: controller.signal
+            };
+            for (let retry = 0;; retry++) {
+                const response = yield (0, undici_1.fetch)(url, options);
+                if (response.status === 200)
+                    return parseIdToken(yield readBody(response));
+                if (retry >= MAX_RETRIES || !RETRY_STATUS_CODES.has(response.status))
+                    throw new Error(TOKEN_REQUEST_FAILED);
+                // Retry only after a complete reply. Use the same deadline for all attempts.
+                yield readBody(response);
+                yield (0, promises_1.setTimeout)(10 * Math.pow(2, retry), undefined, { signal: controller.signal });
+            }
+        }
+        catch (_b) {
+            // Do not include the URL, response body, or credentials in the error.
+            throw new Error(TOKEN_REQUEST_FAILED);
+        }
+        finally {
+            clearTimeout(deadline);
+            controller.abort();
+            try {
+                yield (dispatcher === null || dispatcher === void 0 ? void 0 : dispatcher.destroy());
+            }
+            catch (_c) {
+                // Do not replace the token result with a cleanup error.
+            }
+        }
+    });
+}
 
 
 /***/ },
@@ -5047,15 +5258,15 @@ const timeoutError = (url, timeoutMs) => new KeeperError(`Request to ${truncateU
  * Returns the Authorization header for a payload: the EncryptedBearer header for an OIDC config, or
  * the Signature header for a config that signs. Use it in a custom queryFunction.
  */
-const authorizationHeader = (payload) => { var _a; return (_a = payload.authorization) !== null && _a !== void 0 ? _a : `Signature ${exports.iD.bytesToBase64(payload.signature)}`; };
+const authorizationHeader = (payload) => { var _a; return (_a = payload.authorization) !== null && _a !== void 0 ? _a : `Signature ${exports.platform.bytesToBase64(payload.signature)}`; };
 function connectPlatform(p) {
-    exports.iD = p;
+    exports.platform = p;
 }
-exports.iD = void 0;
+exports.platform = void 0;
 const loadJsonConfig = (config) => {
     let jsonStr = config;
     try {
-        const str = exports.iD.bytesToString(exports.iD.base64ToBytes(config));
+        const str = exports.platform.bytesToString(exports.platform.base64ToBytes(config));
         if (str.trimStart().startsWith('{') && str.trimEnd().endsWith('}'))
             jsonStr = str;
     }
@@ -5107,14 +5318,14 @@ const inMemoryStorage = (storage) => {
         getBytes: key => {
             const bytesString = getValue(key);
             if (bytesString) {
-                return Promise.resolve(exports.iD.base64ToBytes(bytesString));
+                return Promise.resolve(exports.platform.base64ToBytes(bytesString));
             }
             else {
                 return Promise.resolve(undefined);
             }
         },
         saveBytes: (key, value) => {
-            const bytesString = exports.iD.bytesToBase64(value);
+            const bytesString = exports.platform.bytesToBase64(value);
             saveValue(key, bytesString);
             return Promise.resolve();
         },
@@ -5125,7 +5336,7 @@ const inMemoryStorage = (storage) => {
     };
 };
 const setCustomProxyAgent$1 = (proxyAgent) => {
-    exports.iD.setCustomProxyAgent(proxyAgent);
+    exports.platform.setCustomProxyAgent(proxyAgent);
 };
 
 const webSafe64 = (source) => source.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -5134,8 +5345,8 @@ const webSafe64ToRegular = (source) => {
         throw new KeeperError(`webSafe64ToRegular: received ${source === null ? 'null' : 'undefined'}`);
     return source.replace(/-/g, '+').replace(/_/g, '/') + '=='.substring(0, (3 * source.length) % 4);
 };
-const webSafe64ToBytes = (source) => exports.iD.base64ToBytes(webSafe64ToRegular(source));
-const webSafe64FromBytes = (source) => webSafe64(exports.iD.bytesToBase64(source));
+const webSafe64ToBytes = (source) => exports.platform.base64ToBytes(webSafe64ToRegular(source));
+const webSafe64FromBytes = (source) => webSafe64(exports.platform.bytesToBase64(source));
 // extracts public raw from private key for prime256v1 curve in der/pkcs8
 // privateKey: key.slice(36, 68)
 const privateDerToPublicRaw = (key) => key.slice(-65);
@@ -5195,7 +5406,7 @@ const getTotpCode = (url_1, ...args_1) => __awaiter(void 0, [url_1, ...args_1], 
     const secretBytes = b32encode(secret.toUpperCase());
     if (secretBytes == null || secretBytes.length < 1)
         return null;
-    const digest = yield exports.iD.getHmacDigest(algorithm, secretBytes, msg);
+    const digest = yield exports.platform.getHmacDigest(algorithm, secretBytes, msg);
     if (digest.length < 1)
         return null;
     const offset = digest[digest.length - 1] & 0x0f;
@@ -5223,7 +5434,7 @@ const shuffle = (text) => __awaiter(void 0, void 0, void 0, function* () {
     if (result.length > 1) {
         let a = result.split('');
         for (let i = a.length - 1; i > 0; i--) {
-            const j = yield exports.iD.getRandomNumber(i + 1); // 0 <= j <= i
+            const j = yield exports.platform.getRandomNumber(i + 1); // 0 <= j <= i
             if (i != j) {
                 const tmp = a[i];
                 a[i] = a[j];
@@ -5238,7 +5449,7 @@ const randomSample = (length, charset) => __awaiter(void 0, void 0, void 0, func
     let result = '';
     length = Math.abs(length);
     for (let i = 0; i < length; i++)
-        result += yield exports.iD.getRandomCharacterInCharset(charset);
+        result += yield exports.platform.getRandomCharacterInCharset(charset);
     return result;
 });
 /**
@@ -6135,20 +6346,20 @@ const deriveCacheKey = (appKey) => {
     if (!isRawKeyBytes(appKey)) {
         throw new TypeError('deriveCacheKey requires appKey to be raw key bytes (Uint8Array)');
     }
-    return exports.iD.getHmacDigest('SHA256', appKey, CACHE_KEY_LABEL);
+    return exports.platform.getHmacDigest('SHA256', appKey, CACHE_KEY_LABEL);
 };
 // The freshness timestamp goes inside the encrypted payload, not a cleartext header, so GCM's
 // auth tag covers it too - otherwise the staleness check could be bypassed by editing the
 // timestamp bytes without touching the ciphertext at all.
 const encodeCacheBlob = (plaintext, cacheKey) => __awaiter(void 0, void 0, void 0, function* () {
-    const encrypted = yield exports.iD.encryptWithKey(concatBytes(writeTimestamp(Date.now()), plaintext), cacheKey);
+    const encrypted = yield exports.platform.encryptWithKey(concatBytes(writeTimestamp(Date.now()), plaintext), cacheKey);
     return concatBytes(new Uint8Array([CACHE_FORMAT_VERSION]), encrypted);
 });
 const decodeCacheBlob = (raw, cacheKey, maxCacheAgeMs) => __awaiter(void 0, void 0, void 0, function* () {
     if (raw.length < 1 || raw[0] !== CACHE_FORMAT_VERSION) {
         throw new Error('cache blob is not in a recognized format');
     }
-    const decrypted = yield exports.iD.decryptWithKey(raw.subarray(1), cacheKey);
+    const decrypted = yield exports.platform.decryptWithKey(raw.subarray(1), cacheKey);
     if (decrypted.length < 8) {
         throw new Error('cache blob is not in a recognized format');
     }
@@ -6372,7 +6583,7 @@ class KeeperRecordLink {
         if (!/^[A-Za-z0-9+/]*={0,2}$/.test(this.data))
             return null;
         try {
-            return exports.iD.bytesToString(exports.iD.base64ToBytes(this.data));
+            return exports.platform.bytesToString(exports.platform.base64ToBytes(this.data));
         }
         catch (_a) {
             return null;
@@ -6398,11 +6609,11 @@ class KeeperRecordLink {
             if (this.data == null)
                 return null;
             try {
-                const encrypted = exports.iD.base64ToBytes(this.data);
+                const encrypted = exports.platform.base64ToBytes(this.data);
                 const decrypted = recordKey
-                    ? yield exports.iD.decryptWithKey(encrypted, recordKey)
-                    : yield exports.iD.decrypt(encrypted, this.ownerRecordUid);
-                return exports.iD.bytesToString(decrypted);
+                    ? yield exports.platform.decryptWithKey(encrypted, recordKey)
+                    : yield exports.platform.decrypt(encrypted, this.ownerRecordUid);
+                return exports.platform.bytesToString(decrypted);
             }
             catch (_a) {
                 return null;
@@ -6472,7 +6683,7 @@ const getUidBytes = () => {
     const dash = new Uint8Array([248, 127]);
     let bytes = new Uint8Array(16);
     for (let i = 0; i < 8; i++) {
-        bytes = exports.iD.getRandomBytes(16);
+        bytes = exports.platform.getRandomBytes(16);
         if ((dash[0] & bytes[0]) != dash[0])
             break;
     }
@@ -6515,10 +6726,10 @@ const resolveOidcToken = (option) => __awaiter(void 0, void 0, void 0, function*
     let token;
     let source;
     if (option === undefined) {
-        if (!exports.iD.oidcTokenFromEnvironment) {
+        if (!exports.platform.oidcTokenFromEnvironment) {
             throw new KeeperError('No OIDC token source is configured. Pass the oidcToken option');
         }
-        const value = yield exports.iD.oidcTokenFromEnvironment();
+        const value = yield exports.platform.oidcTokenFromEnvironment();
         if (typeof value !== 'string' || value.trim() === '') {
             throw new KeeperError('No OIDC token source is configured. Pass oidcToken, or set KSM_OIDC_TOKEN_FILE or KSM_OIDC_TOKEN');
         }
@@ -6567,8 +6778,8 @@ const prepareGetPayload = (storage, queryOptions) => __awaiter(void 0, void 0, v
     };
     const appKey = yield storage.getBytes(KEY_APP_KEY);
     if (!appKey) {
-        const publicKey = yield exports.iD.exportPublicKey(KEY_PRIVATE_KEY, storage);
-        payload.publicKey = exports.iD.bytesToBase64(publicKey);
+        const publicKey = yield exports.platform.exportPublicKey(KEY_PRIVATE_KEY, storage);
+        payload.publicKey = exports.platform.bytesToBase64(publicKey);
     }
     if (queryOptions === null || queryOptions === void 0 ? void 0 : queryOptions.recordsFilter) {
         payload.requestedRecords = queryOptions.recordsFilter;
@@ -6607,8 +6818,8 @@ const prepareUpdatePayload = (storage, record, updateOptions) => __awaiter(void 
             }
         }
     }
-    const recordBytes = exports.iD.stringToBytes(JSON.stringify(record.data));
-    const encryptedRecord = yield exports.iD.encrypt(recordBytes, record.recordUid || KEY_APP_KEY);
+    const recordBytes = exports.platform.stringToBytes(JSON.stringify(record.data));
+    const encryptedRecord = yield exports.platform.encrypt(recordBytes, record.recordUid || KEY_APP_KEY);
     const payload = {
         clientVersion: 'ms' + packageVersion,
         clientId: clientId,
@@ -6682,14 +6893,14 @@ const prepareCreatePayload = (storage, createOptions, recordData, driveKeyUid) =
         throw new Error('Client Id is missing from the configuration');
     }
     if (driveKeyUid) {
-        const driveRecordKey = exports.iD.getRandomBytes(32);
+        const driveRecordKey = exports.platform.getRandomBytes(32);
         return {
             clientVersion: 'ms' + packageVersion,
             clientId: clientId,
             recordUid: webSafe64FromBytes(getUidBytes()),
-            recordKey: exports.iD.bytesToBase64(yield exports.iD.encrypt(driveRecordKey, driveKeyUid)),
+            recordKey: exports.platform.bytesToBase64(yield exports.platform.encrypt(driveRecordKey, driveKeyUid)),
             folderUid: createOptions.folderUid,
-            data: webSafe64FromBytes(yield exports.iD.encryptWithKey(padDriveRecord(exports.iD.stringToBytes(JSON.stringify(recordData))), driveRecordKey)),
+            data: webSafe64FromBytes(yield exports.platform.encryptWithKey(padDriveRecord(exports.platform.stringToBytes(JSON.stringify(recordData))), driveRecordKey)),
             subFolderUid: createOptions.subFolderUid
         };
     }
@@ -6700,19 +6911,19 @@ const prepareCreatePayload = (storage, createOptions, recordData, driveKeyUid) =
         }
         throw new Error('Application owner public key is missing from the configuration');
     }
-    const recordBytes = exports.iD.stringToBytes(JSON.stringify(recordData));
-    const recordKey = exports.iD.getRandomBytes(32);
+    const recordBytes = exports.platform.stringToBytes(JSON.stringify(recordData));
+    const recordKey = exports.platform.getRandomBytes(32);
     const recordUid = getUidBytes();
-    const encryptedRecord = yield exports.iD.encryptWithKey(recordBytes, recordKey);
-    const encryptedRecordKey = yield exports.iD.publicEncrypt(recordKey, ownerPublicKey);
-    const encryptedFolderKey = yield exports.iD.encrypt(recordKey, createOptions.folderUid);
+    const encryptedRecord = yield exports.platform.encryptWithKey(recordBytes, recordKey);
+    const encryptedRecordKey = yield exports.platform.publicEncrypt(recordKey, ownerPublicKey);
+    const encryptedFolderKey = yield exports.platform.encrypt(recordKey, createOptions.folderUid);
     return {
         clientVersion: 'ms' + packageVersion,
         clientId: clientId,
         recordUid: webSafe64FromBytes(recordUid),
-        recordKey: exports.iD.bytesToBase64(encryptedRecordKey),
+        recordKey: exports.platform.bytesToBase64(encryptedRecordKey),
         folderUid: createOptions.folderUid,
-        folderKey: exports.iD.bytesToBase64(encryptedFolderKey),
+        folderKey: exports.platform.bytesToBase64(encryptedFolderKey),
         data: webSafe64FromBytes(encryptedRecord),
         subFolderUid: createOptions.subFolderUid
     };
@@ -6723,17 +6934,17 @@ const prepareCreateFolderPayload = (storage, createOptions, folderName) => __awa
     if (!clientId) {
         throw new Error('Client Id is missing from the configuration');
     }
-    const folderDataBytes = exports.iD.stringToBytes(JSON.stringify({
+    const folderDataBytes = exports.platform.stringToBytes(JSON.stringify({
         name: folderName
     }));
-    const folderKey = exports.iD.getRandomBytes(32);
+    const folderKey = exports.platform.getRandomBytes(32);
     const folderUid = getUidBytes();
     // CBC on purpose, for the classic shared folder this call targets. Do not switch it to GCM: the
     // server accepts a GCM key here but stores it under the CBC key type, and Commander and 17.x
     // readers then cannot unwrap the subfolder (it shows a blank name). GCM is only for a Keeper
     // Drive parent, which needs its own detection and payload.
-    const encryptedFolderData = yield exports.iD.encryptWithKey(folderDataBytes, folderKey, true);
-    const encryptedFolderKey = yield exports.iD.encrypt(folderKey, createOptions.folderUid, undefined, true);
+    const encryptedFolderData = yield exports.platform.encryptWithKey(folderDataBytes, folderKey, true);
+    const encryptedFolderKey = yield exports.platform.encrypt(folderKey, createOptions.folderUid, undefined, true);
     return {
         clientVersion: 'ms' + packageVersion,
         clientId: clientId,
@@ -6758,9 +6969,9 @@ const prepareUpdateFolderPayload = (storage, folderUid, folderName, useGcm, fold
     // drops an own "__proto__" key.
     const updatedData = JSON.parse(JSON.stringify(folderData !== null && folderData !== void 0 ? folderData : {}));
     updatedData.name = folderName;
-    const folderDataBytes = exports.iD.stringToBytes(JSON.stringify(updatedData));
+    const folderDataBytes = exports.platform.stringToBytes(JSON.stringify(updatedData));
     // Must match the cipher the folder was written with: CBC data on a GCM folder is read back corrupted.
-    const encryptedFolderData = yield exports.iD.encrypt(folderDataBytes, folderUid, undefined, !useGcm);
+    const encryptedFolderData = yield exports.platform.encrypt(folderDataBytes, folderUid, undefined, !useGcm);
     return {
         clientVersion: 'ms' + packageVersion,
         clientId: clientId,
@@ -6788,13 +6999,13 @@ const prepareFileUploadPayload = (storage, ownerRecord, file) => __awaiter(void 
         lastModified: new Date().getTime(),
         type: file.type
     };
-    const fileRecordBytes = exports.iD.stringToBytes(JSON.stringify(fileData));
-    const fileRecordKey = exports.iD.getRandomBytes(32);
-    const fileRecordUid = webSafe64FromBytes(exports.iD.getRandomBytes(16));
-    const encryptedFileRecord = yield exports.iD.encryptWithKey(fileRecordBytes, fileRecordKey);
-    const encryptedFileRecordKey = yield exports.iD.publicEncrypt(fileRecordKey, ownerPublicKey);
-    const encryptedLinkKey = yield exports.iD.encrypt(fileRecordKey, ownerRecord.recordUid || KEY_APP_KEY);
-    const encryptedFileData = yield exports.iD.encryptWithKey(file.data, fileRecordKey);
+    const fileRecordBytes = exports.platform.stringToBytes(JSON.stringify(fileData));
+    const fileRecordKey = exports.platform.getRandomBytes(32);
+    const fileRecordUid = webSafe64FromBytes(exports.platform.getRandomBytes(16));
+    const encryptedFileRecord = yield exports.platform.encryptWithKey(fileRecordBytes, fileRecordKey);
+    const encryptedFileRecordKey = yield exports.platform.publicEncrypt(fileRecordKey, ownerPublicKey);
+    const encryptedLinkKey = yield exports.platform.encrypt(fileRecordKey, ownerRecord.recordUid || KEY_APP_KEY);
+    const encryptedFileData = yield exports.platform.encryptWithKey(file.data, fileRecordKey);
     let fileRef = ownerRecord.data.fields.find(x => x.type == 'fileRef');
     if (fileRef) {
         fileRef.value.push(fileRecordUid);
@@ -6803,28 +7014,28 @@ const prepareFileUploadPayload = (storage, ownerRecord, file) => __awaiter(void 
         fileRef = { type: 'fileRef', value: [fileRecordUid] };
         ownerRecord.data.fields.push(fileRef);
     }
-    const ownerRecordBytes = exports.iD.stringToBytes(JSON.stringify(ownerRecord.data));
-    const encryptedOwnerRecord = yield exports.iD.encrypt(ownerRecordBytes, ownerRecord.recordUid || KEY_APP_KEY);
+    const ownerRecordBytes = exports.platform.stringToBytes(JSON.stringify(ownerRecord.data));
+    const encryptedOwnerRecord = yield exports.platform.encrypt(ownerRecordBytes, ownerRecord.recordUid || KEY_APP_KEY);
     return {
         payload: {
             clientVersion: 'ms' + packageVersion,
             clientId: clientId,
             fileRecordUid: fileRecordUid,
-            fileRecordKey: exports.iD.bytesToBase64(encryptedFileRecordKey),
+            fileRecordKey: exports.platform.bytesToBase64(encryptedFileRecordKey),
             fileRecordData: webSafe64FromBytes(encryptedFileRecord),
             ownerRecordUid: ownerRecord.recordUid,
             ownerRecordData: webSafe64FromBytes(encryptedOwnerRecord),
             ownerRecordRevision: ownerRecord.revision,
-            linkKey: exports.iD.bytesToBase64(encryptedLinkKey),
+            linkKey: exports.platform.bytesToBase64(encryptedLinkKey),
             fileSize: encryptedFileData.length
         },
         encryptedFileData
     };
 });
 const postFunction = (url, transmissionKey, payload, allowUnverifiedCertificate, timeoutMs) => __awaiter(void 0, void 0, void 0, function* () {
-    return exports.iD.post(url, payload.payload, {
+    return exports.platform.post(url, payload.payload, {
         PublicKeyId: transmissionKey.publicKeyId.toString(),
-        TransmissionKey: exports.iD.bytesToBase64(transmissionKey.encryptedKey),
+        TransmissionKey: exports.platform.bytesToBase64(transmissionKey.encryptedKey),
         Authorization: authorizationHeader(payload)
     }, allowUnverifiedCertificate, timeoutMs);
 });
@@ -6923,7 +7134,7 @@ const warnUnsavedServerKeyId = (storage) => {
 };
 const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, function* () {
     return serializeOn(storage, () => __awaiter(void 0, void 0, void 0, function* () {
-        const transmissionKey = exports.iD.getRandomBytes(32);
+        const transmissionKey = exports.platform.getRandomBytes(32);
         const keyNumberString = yield readNormalizedString(storage, KEY_SERVER_PUBLIC_KEY_ID);
         const customPublicKeyB64 = yield readNormalizedString(storage, KEY_SERVER_PUBLIC_KEY);
         if (customPublicKeyB64) {
@@ -6935,7 +7146,7 @@ const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, f
             }
             const keyNumber = parseServerKeyId(keyNumberString);
             const customPublicKey = webSafe64ToBytes(customPublicKeyB64);
-            const encryptedKey = yield exports.iD.publicEncrypt(transmissionKey, customPublicKey);
+            const encryptedKey = yield exports.platform.publicEncrypt(transmissionKey, customPublicKey);
             return { publicKeyId: keyNumber, key: transmissionKey, encryptedKey };
         }
         // The custom-key branch above returns first, because a custom key pairs only with its own
@@ -6944,7 +7155,7 @@ const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, f
         const idString = unsaved && unsaved.stored === keyNumberString ? unsaved.rotated : keyNumberString;
         const keyNumber = idString ? Number(idString) : DEFAULT_KEY_NUMBER;
         const effectiveKeyNumber = keyNumber in keeperPublicKeys ? keyNumber : DEFAULT_KEY_NUMBER;
-        const encryptedKey = yield exports.iD.publicEncrypt(transmissionKey, keeperPublicKeys[effectiveKeyNumber]);
+        const encryptedKey = yield exports.platform.publicEncrypt(transmissionKey, keeperPublicKeys[effectiveKeyNumber]);
         return {
             publicKeyId: effectiveKeyNumber,
             key: transmissionKey,
@@ -6953,18 +7164,18 @@ const generateTransmissionKey = (storage) => __awaiter(void 0, void 0, void 0, f
     }));
 });
 const encryptAndSignPayload = (storage, transmissionKey, payload, oidcToken) => __awaiter(void 0, void 0, void 0, function* () {
-    const payloadBytes = exports.iD.stringToBytes(JSON.stringify(payload));
-    const encryptedPayload = yield exports.iD.encryptWithKey(payloadBytes, transmissionKey.key);
+    const payloadBytes = exports.platform.stringToBytes(JSON.stringify(payload));
+    const encryptedPayload = yield exports.platform.encryptWithKey(payloadBytes, transmissionKey.key);
     if (oidcToken !== undefined) {
         // No private key exists for an OIDC client, so nothing is signed. The token is encrypted
         // under this request's transmission key and never sent in the clear.
-        const encryptedToken = yield exports.iD.encryptWithKey(exports.iD.stringToBytes(oidcToken), transmissionKey.key);
-        return { payload: encryptedPayload, signature: new Uint8Array(), authorization: `EncryptedBearer ${exports.iD.bytesToBase64(encryptedToken)}` };
+        const encryptedToken = yield exports.platform.encryptWithKey(exports.platform.stringToBytes(oidcToken), transmissionKey.key);
+        return { payload: encryptedPayload, signature: new Uint8Array(), authorization: `EncryptedBearer ${exports.platform.bytesToBase64(encryptedToken)}` };
     }
     const signatureBase = new Uint8Array(transmissionKey.encryptedKey.length + encryptedPayload.length);
     signatureBase.set(transmissionKey.encryptedKey, 0);
     signatureBase.set(encryptedPayload, transmissionKey.encryptedKey.length);
-    const signature = yield exports.iD.sign(signatureBase, KEY_PRIVATE_KEY, storage);
+    const signature = yield exports.platform.sign(signatureBase, KEY_PRIVATE_KEY, storage);
     return { payload: encryptedPayload, signature };
 });
 // Shared by postQuery, fetchAndDecryptSecrets, and initializeStorage's custom-key token branch -
@@ -7118,7 +7329,7 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
                 // the throttle-exhausted or key-rotation-exhausted throws, which are synthetic
                 // strings with no body content at all.
                 const decodableBytes = response.data.slice(0, MAX_ERROR_BODY_DECODE_BYTES);
-                const fullErrorMessage = exports.iD.bytesToString(decodableBytes);
+                const fullErrorMessage = exports.platform.bytesToString(decodableBytes);
                 // Throttle retry with exponential backoff + jitter. Checked before key-rotation
                 // so that path is untouched. Gated on 403 or 429 so a response on neither status,
                 // carrying a {"error":"throttled"} body, is not retried.
@@ -7200,12 +7411,12 @@ const postQuery = (options, path, payload, transport) => __awaiter(void 0, void 
                         throw new KeeperError('The server rejected the request with HTTP 400 and an HTML page. A large OIDC token can cause this.');
                     }
                 }
-                throw new Error(exports.iD.bytesToString(response.data.slice(0, 1000)));
+                throw new Error(exports.platform.bytesToString(response.data.slice(0, 1000)));
             }
             throw new Error(`unknown ksm error, code ${response.statusCode}`);
         }
         return response.data && response.data.length > 0
-            ? exports.iD.decryptWithKey(response.data, transmissionKey.key)
+            ? exports.platform.decryptWithKey(response.data, transmissionKey.key)
             : new Uint8Array();
     }
 });
@@ -7224,7 +7435,7 @@ const oidcRejectionMessage = (status, code, message, option) => {
 // data, so this function throws a fixed message and no text from the parser.
 const parseDecryptedJson = (decrypted, message, uid) => {
     try {
-        return JSON.parse(exports.iD.bytesToString(decrypted));
+        return JSON.parse(exports.platform.bytesToString(decrypted));
     }
     catch (_a) {
         throw new KeeperCryptoError(message, 'malformed-data', uid);
@@ -7243,7 +7454,7 @@ const skipErrorText = (e) => {
     return typeof name === 'string' && name.length > 0 ? name : (e === null ? 'null' : typeof e);
 };
 const decryptRecord = (record, storage) => __awaiter(void 0, void 0, void 0, function* () {
-    const decryptedRecord = yield exports.iD.decrypt(exports.iD.base64ToBytes(record.data), record.recordUid || KEY_APP_KEY, storage);
+    const decryptedRecord = yield exports.platform.decrypt(exports.platform.base64ToBytes(record.data), record.recordUid || KEY_APP_KEY, storage);
     const keeperRecord = {
         recordUid: record.recordUid,
         data: parseDecryptedJson(decryptedRecord, `Record ${record.recordUid} decrypted data is not valid JSON`, record.recordUid),
@@ -7256,8 +7467,8 @@ const decryptRecord = (record, storage) => __awaiter(void 0, void 0, void 0, fun
         keeperRecord.files = [];
         for (const file of record.files) {
             try {
-                yield exports.iD.unwrap(exports.iD.base64ToBytes(file.fileKey), file.fileUid, record.recordUid || KEY_APP_KEY);
-                const decryptedFile = yield exports.iD.decrypt(exports.iD.base64ToBytes(file.data), file.fileUid);
+                yield exports.platform.unwrap(exports.platform.base64ToBytes(file.fileKey), file.fileUid, record.recordUid || KEY_APP_KEY);
+                const decryptedFile = yield exports.platform.decrypt(exports.platform.base64ToBytes(file.data), file.fileUid);
                 keeperRecord.files.push({
                     fileUid: file.fileUid,
                     data: parseDecryptedJson(decryptedFile, `File ${file.fileUid} decrypted data is not valid JSON`, file.fileUid),
@@ -7288,12 +7499,12 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
     yield persistServerPublicKeyOptions(storage, options.serverPublicKey, options.serverPublicKeyId);
     const payload = yield prepareGetPayload(storage, queryOptions);
     const responseData = yield postQuery(options, 'get_secret', payload);
-    const response = JSON.parse(exports.iD.bytesToString(responseData));
+    const response = JSON.parse(exports.platform.bytesToString(responseData));
     const records = [];
     let justBound = false;
     if (response.encryptedAppKey) {
         justBound = true;
-        yield exports.iD.unwrap(exports.iD.base64ToBytes(response.encryptedAppKey), KEY_APP_KEY, KEY_CLIENT_KEY, storage);
+        yield exports.platform.unwrap(exports.platform.base64ToBytes(response.encryptedAppKey), KEY_APP_KEY, KEY_CLIENT_KEY, storage);
         yield storage.delete(KEY_CLIENT_KEY);
         yield storage.saveString(KEY_OWNER_PUBLIC_KEY, response.appOwnerPublicKey);
     }
@@ -7308,7 +7519,7 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
                 // Keep an AES-CBC copy of a classic folder key too. createFolder wraps a new subfolder
                 // key with it, and the browser platform keeps that copy apart from the AES-GCM key.
                 // An NSF folder (it has data) uses only AES-GCM, so its key gets no AES-CBC copy.
-                yield exports.iD.unwrap(exports.iD.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data);
+                yield exports.platform.unwrap(exports.platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data);
                 folderKeyIds.add(folder.folderUid);
             }
             catch (e) {
@@ -7326,7 +7537,7 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
                     const unwrappingKeyId = record.innerFolderUid && folderKeyIds.has(record.innerFolderUid)
                         ? record.innerFolderUid
                         : KEY_APP_KEY;
-                    yield exports.iD.unwrap(exports.iD.base64ToBytes(record.recordKey), record.recordUid, unwrappingKeyId, storage, true);
+                    yield exports.platform.unwrap(exports.platform.base64ToBytes(record.recordKey), record.recordUid, unwrappingKeyId, storage, true);
                 }
                 const decryptedRecord = yield decryptRecord(record, storage);
                 if (record.innerFolderUid && folderKeyIds.has(record.innerFolderUid)) {
@@ -7349,7 +7560,7 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
                 if (!folder.folderKey)
                     throw new Error(`Folder key missing for UID ${folder.folderUid}; reinitialize with a fresh One-Time Token`);
                 // The same AES-CBC copy rule as in the first folders loop above.
-                yield exports.iD.unwrap(exports.iD.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data);
+                yield exports.platform.unwrap(exports.platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, !folder.data);
                 const isDrive = !!folder.data;
                 if (isDrive) {
                     driveFolders.push({
@@ -7363,7 +7574,7 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
                     try {
                         if (!record.recordKey)
                             throw new KeeperError(`Record key missing for UID ${record.recordUid} in folder ${folder.folderUid}`);
-                        yield exports.iD.unwrap(exports.iD.base64ToBytes(record.recordKey), record.recordUid, folder.folderUid);
+                        yield exports.platform.unwrap(exports.platform.base64ToBytes(record.recordKey), record.recordUid, folder.folderUid);
                         const decryptedRecord = yield decryptRecord(record);
                         decryptedRecord.folderUid = folder.folderUid;
                         if (isDrive) {
@@ -7383,9 +7594,9 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
     }
     let appData;
     if (response.appData) {
-        const decryptedAppData = yield exports.iD.decrypt(webSafe64ToBytes(response.appData), KEY_APP_KEY, storage);
+        const decryptedAppData = yield exports.platform.decrypt(webSafe64ToBytes(response.appData), KEY_APP_KEY, storage);
         try {
-            appData = JSON.parse(exports.iD.bytesToString(decryptedAppData));
+            appData = JSON.parse(exports.platform.bytesToString(decryptedAppData));
         }
         catch (_a) {
             // The parser message can hold a slice of the decrypted text, so use a fixed message.
@@ -7408,11 +7619,11 @@ const fetchAndDecryptSecrets = (options, queryOptions) => __awaiter(void 0, void
 // NSF folder names use AES-GCM. Return an empty name if the SDK cannot read the name.
 const decryptDriveFolderName = (folder, storage) => __awaiter(void 0, void 0, void 0, function* () {
     try {
-        const decrypted = yield tryDecryptGcmFolderData(exports.iD.base64ToBytes(folder.data), folder.folderUid, storage);
+        const decrypted = yield tryDecryptGcmFolderData(exports.platform.base64ToBytes(folder.data), folder.folderUid, storage);
         if (decrypted === undefined) {
             return '';
         }
-        const data = JSON.parse(exports.iD.bytesToString(decrypted));
+        const data = JSON.parse(exports.platform.bytesToString(decrypted));
         return isPlainJsonObject(data) && typeof data.name === 'string' ? data.name : '';
     }
     catch (_a) {
@@ -7479,7 +7690,7 @@ const tryDecryptGcmFolderData = (data, folderUid, storage) => __awaiter(void 0, 
             continue;
         }
         try {
-            return yield exports.iD.decrypt(data.subarray(0, length), folderUid, storage, false);
+            return yield exports.platform.decrypt(data.subarray(0, length), folderUid, storage, false);
         }
         catch (_a) {
             // A failed tag check only means this length is not the real one.
@@ -7493,16 +7704,16 @@ const decryptRootFolderData = (data, folderUid, storage) => __awaiter(void 0, vo
     if (decrypted !== undefined) {
         return { decrypted, useGcm: true };
     }
-    return { decrypted: yield runCrypto(() => exports.iD.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false };
+    return { decrypted: yield runCrypto(() => exports.platform.decrypt(data, folderUid, storage, true), 'format', folderUid), useGcm: false };
 });
 const fetchAndDecryptFolders = (options, callOnDecryptionError, transport) => __awaiter(void 0, void 0, void 0, function* () {
     const storage = options.storage;
     const payload = yield prepareGetPayload(storage);
     const responseData = yield postQuery(options, 'get_folders', payload, transport);
-    const response = JSON.parse(exports.iD.bytesToString(responseData));
+    const response = JSON.parse(exports.platform.bytesToString(responseData));
     const justBound = !!response.encryptedAppKey;
     if (response.encryptedAppKey) {
-        yield exports.iD.unwrap(exports.iD.base64ToBytes(response.encryptedAppKey), KEY_APP_KEY, KEY_CLIENT_KEY, storage);
+        yield exports.platform.unwrap(exports.platform.base64ToBytes(response.encryptedAppKey), KEY_APP_KEY, KEY_CLIENT_KEY, storage);
         yield storage.delete(KEY_CLIENT_KEY);
         if (response.appOwnerPublicKey) {
             yield storage.saveString(KEY_OWNER_PUBLIC_KEY, response.appOwnerPublicKey);
@@ -7535,14 +7746,14 @@ const fetchAndDecryptFolders = (options, callOnDecryptionError, transport) => __
                     // 'integrity' because the tag check is a real authentication result.
                     // The decode is inside runCrypto because the browser's atob throws on invalid
                     // characters; unclassified, that surfaces as 'unknown' instead of 'format'.
-                    const folderKeyBytes = yield runCrypto(() => __awaiter(void 0, void 0, void 0, function* () { return exports.iD.base64ToBytes(folder.folderKey); }), 'format', folder.folderUid);
+                    const folderKeyBytes = yield runCrypto(() => __awaiter(void 0, void 0, void 0, function* () { return exports.platform.base64ToBytes(folder.folderKey); }), 'format', folder.folderUid);
                     const wrappedWithGcm = folderKeyBytes.length === 60;
                     decryptedFolder.useGcm = wrappedWithGcm;
-                    yield runCrypto(() => exports.iD.unwrap(folderKeyBytes, folder.folderUid, sharedFolderUid, storage, true, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid);
+                    yield runCrypto(() => exports.platform.unwrap(folderKeyBytes, folder.folderUid, sharedFolderUid, storage, true, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid);
                     // A CBC decrypt that succeeds on tampered ciphertext without recovering the original
                     // plaintext is caught below as 'malformed-data' rather than treated as a verified
                     // result - CBC success proves nothing about integrity.
-                    decryptedData = yield runCrypto(() => exports.iD.decrypt(exports.iD.base64ToBytes(folder.data), folder.folderUid, storage, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid);
+                    decryptedData = yield runCrypto(() => exports.platform.decrypt(exports.platform.base64ToBytes(folder.data), folder.folderUid, storage, !wrappedWithGcm), wrappedWithGcm ? 'integrity' : 'format', folder.folderUid);
                 }
                 else {
                     // unwrappingKeyId === appKey always forces the WRAPPING key to be loaded as
@@ -7554,16 +7765,16 @@ const fetchAndDecryptFolders = (options, callOnDecryptionError, transport) => __
                     // the CBC fallback of decryptRootFolderData needs, since a WebCrypto CryptoKey
                     // is bound to one algorithm. Node's raw-byte keys need no second copy, so
                     // dropping this argument would silently break browser-only folder decryption.
-                    yield runCrypto(() => exports.iD.unwrap(exports.iD.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, true), 'integrity', folder.folderUid);
+                    yield runCrypto(() => exports.platform.unwrap(exports.platform.base64ToBytes(folder.folderKey), folder.folderUid, KEY_APP_KEY, storage, true, true), 'integrity', folder.folderUid);
                     // The decode is inside runCrypto for the same reason as the subfolder key above.
-                    const rootData = yield runCrypto(() => __awaiter(void 0, void 0, void 0, function* () { return exports.iD.base64ToBytes(folder.data); }), 'format', folder.folderUid);
+                    const rootData = yield runCrypto(() => __awaiter(void 0, void 0, void 0, function* () { return exports.platform.base64ToBytes(folder.data); }), 'format', folder.folderUid);
                     const root = yield decryptRootFolderData(rootData, folder.folderUid, storage);
                     decryptedData = root.decrypted;
                     decryptedFolder.useGcm = root.useGcm;
                 }
                 let parsedData;
                 try {
-                    parsedData = JSON.parse(exports.iD.bytesToString(decryptedData));
+                    parsedData = JSON.parse(exports.platform.bytesToString(decryptedData));
                     // Only data that the SDK decrypted and parsed becomes folder data. A placeholder
                     // for unreadable data must never become folder data, or a rename writes it back.
                     if (isPlainJsonObject(parsedData)) {
@@ -7607,8 +7818,8 @@ const fetchAndDecryptFolders = (options, callOnDecryptionError, transport) => __
     return { folders, justBound };
 });
 const getClientId = (clientKey) => __awaiter(void 0, void 0, void 0, function* () {
-    const clientKeyHash = yield exports.iD.hash(webSafe64ToBytes(clientKey), CLIENT_ID_HASH_TAG);
-    return exports.iD.bytesToBase64(clientKeyHash);
+    const clientKeyHash = yield exports.platform.hash(webSafe64ToBytes(clientKey), CLIENT_ID_HASH_TAG);
+    return exports.platform.bytesToBase64(clientKeyHash);
 });
 const initializeStorage = (storage, oneTimeToken, hostName) => __awaiter(void 0, void 0, void 0, function* () {
     if (yield isOidcStorage(storage)) {
@@ -7661,8 +7872,8 @@ const initializeStorage = (storage, oneTimeToken, hostName) => __awaiter(void 0,
         }
     }
     const clientKeyBytes = webSafe64ToBytes(clientKey);
-    const clientKeyHash = yield exports.iD.hash(clientKeyBytes, CLIENT_ID_HASH_TAG);
-    const clientId = exports.iD.bytesToBase64(clientKeyHash);
+    const clientKeyHash = yield exports.platform.hash(clientKeyBytes, CLIENT_ID_HASH_TAG);
+    const clientId = exports.platform.bytesToBase64(clientKeyHash);
     const existingClientId = yield storage.getString(KEY_CLIENT_ID);
     if (existingClientId) {
         if (existingClientId === clientId) {
@@ -7672,8 +7883,8 @@ const initializeStorage = (storage, oneTimeToken, hostName) => __awaiter(void 0,
     }
     yield storage.saveString(KEY_HOSTNAME, host);
     yield storage.saveString(KEY_CLIENT_ID, clientId);
-    yield exports.iD.importKey(KEY_CLIENT_KEY, clientKeyBytes, storage);
-    yield exports.iD.generatePrivateKey(KEY_PRIVATE_KEY, storage);
+    yield exports.platform.importKey(KEY_CLIENT_KEY, clientKeyBytes, storage);
+    yield exports.platform.generatePrivateKey(KEY_PRIVATE_KEY, storage);
 });
 const getSecrets = (options, recordsFilter) => __awaiter(void 0, void 0, void 0, function* () {
     const queryOptions = recordsFilter
@@ -7682,7 +7893,7 @@ const getSecrets = (options, recordsFilter) => __awaiter(void 0, void 0, void 0,
     return getSecrets2(options, queryOptions);
 });
 const getSecrets2 = (options, queryOptions) => __awaiter(void 0, void 0, void 0, function* () {
-    exports.iD.cleanKeyCache();
+    exports.platform.cleanKeyCache();
     const { secrets, justBound } = yield fetchAndDecryptSecrets(options, queryOptions);
     if (justBound) {
         try {
@@ -7716,7 +7927,7 @@ const fetchFoldersCompletingBind = (options_1, ...args_1) => __awaiter(void 0, [
 // get_secret: it downloads every record the application can access and fails above the server's
 // 30,000-record limit. It does not list an empty NSF folder.
 const getFolders = (options_1, ...args_1) => __awaiter(void 0, [options_1, ...args_1], void 0, function* (options, includeNsf = false) {
-    exports.iD.cleanKeyCache();
+    exports.platform.cleanKeyCache();
     const folders = yield fetchFoldersCompletingBind(options);
     if (!includeNsf) {
         return folders;
@@ -7938,7 +8149,7 @@ const completeTransaction = (options_1, recordUid_1, ...args_1) => __awaiter(voi
 const deleteSecret = (options, recordUids) => __awaiter(void 0, void 0, void 0, function* () {
     const payload = yield prepareDeletePayload(options.storage, recordUids);
     const responseData = yield postQuery(options, 'delete_secret', payload);
-    const response = JSON.parse(exports.iD.bytesToString(responseData));
+    const response = JSON.parse(exports.platform.bytesToString(responseData));
     for (const r of (response.records || [])) {
         if (r.responseCode !== 'ok') {
             console.error(`Failed to delete record ${r.recordUid}: ${r.responseCode} ${r.errorMessage}`);
@@ -7980,7 +8191,7 @@ const deleteFolder = (options, folderUids, forceDeletion) => __awaiter(void 0, v
     if (sendable.length > 0 || folderUids.length === 0) {
         const payload = yield prepareDeleteFolderPayload(options.storage, sendable, forceDeletion);
         const responseData = yield postQuery(options, 'delete_folder', payload, postFunction);
-        response = JSON.parse(exports.iD.bytesToString(responseData));
+        response = JSON.parse(exports.platform.bytesToString(responseData));
     }
     // One result per input position, repeats included. The first server result for a UID wins.
     const served = new Map();
@@ -8055,7 +8266,7 @@ const createFolder = (options, createOptions, folderName, folders) => __awaiter(
     if (isDriveTarget) {
         throw new KeeperError(DRIVE_FOLDER_CREATE_REFUSED);
     }
-    if (!exports.iD.hasKeysCached()) {
+    if (!exports.platform.hasKeysCached()) {
         yield getSecrets(options); // need to warm up keys cache before posting a record
     }
     const payload = yield prepareCreateFolderPayload(options.storage, createOptions, folderName);
@@ -8077,7 +8288,7 @@ const updateFolder = (options, folderUid, folderName, folders) => __awaiter(void
     if ((folders || []).some(f => f.isDrive && f.folderUid === folderUid)) {
         throw new KeeperError(DRIVE_FOLDER_UPDATE_REFUSED);
     }
-    if (!exports.iD.hasKeysCached()) {
+    if (!exports.platform.hasKeysCached()) {
         yield getSecrets(options); // need to warm up keys cache before posting a record
     }
     // fetchFoldersCompletingBind, not getFolders: getFolders clears the key cache first, which would
@@ -8133,12 +8344,12 @@ const updateFolder = (options, folderUid, folderName, folders) => __awaiter(void
 // options.allowUnverifiedCertificate is not honored here: platform.get has no such parameter,
 // unlike platform.post.
 const downloadFile = (file, timeoutMs, options) => __awaiter(void 0, void 0, void 0, function* () {
-    const fileResponse = yield exports.iD.get(file.url, {}, validateTimeoutMs(timeoutMs !== null && timeoutMs !== void 0 ? timeoutMs : options === null || options === void 0 ? void 0 : options.requestTimeoutMs));
-    return exports.iD.decrypt(fileResponse.data, file.fileUid);
+    const fileResponse = yield exports.platform.get(file.url, {}, validateTimeoutMs(timeoutMs !== null && timeoutMs !== void 0 ? timeoutMs : options === null || options === void 0 ? void 0 : options.requestTimeoutMs));
+    return exports.platform.decrypt(fileResponse.data, file.fileUid);
 });
 const downloadThumbnail = (file, timeoutMs, options) => __awaiter(void 0, void 0, void 0, function* () {
-    const fileResponse = yield exports.iD.get(file.thumbnailUrl, {}, validateTimeoutMs(timeoutMs !== null && timeoutMs !== void 0 ? timeoutMs : options === null || options === void 0 ? void 0 : options.requestTimeoutMs));
-    return exports.iD.decrypt(fileResponse.data, file.fileUid);
+    const fileResponse = yield exports.platform.get(file.thumbnailUrl, {}, validateTimeoutMs(timeoutMs !== null && timeoutMs !== void 0 ? timeoutMs : options === null || options === void 0 ? void 0 : options.requestTimeoutMs));
+    return exports.platform.decrypt(fileResponse.data, file.fileUid);
 });
 const uploadFile = (options, ownerRecord, file, timeoutMs) => __awaiter(void 0, void 0, void 0, function* () {
     // Resolved before prepareFileUploadPayload/postQuery run: postQuery's 'add_file' call
@@ -8148,8 +8359,8 @@ const uploadFile = (options, ownerRecord, file, timeoutMs) => __awaiter(void 0, 
     const resolvedUploadTimeoutMs = validateTimeoutMs(timeoutMs !== null && timeoutMs !== void 0 ? timeoutMs : options.requestTimeoutMs);
     const { payload, encryptedFileData } = yield prepareFileUploadPayload(options.storage, ownerRecord, file);
     const responseData = yield postQuery(options, 'add_file', payload);
-    const response = JSON.parse(exports.iD.bytesToString(responseData));
-    const uploadResult = yield exports.iD.fileUpload(response.url, JSON.parse(response.parameters), encryptedFileData, resolvedUploadTimeoutMs);
+    const response = JSON.parse(exports.platform.bytesToString(responseData));
+    const uploadResult = yield exports.platform.fileUpload(response.url, JSON.parse(response.parameters), encryptedFileData, resolvedUploadTimeoutMs);
     if (uploadResult.statusCode !== response.successStatusCode) {
         throw new Error(`Upload failed (${uploadResult.statusMessage}), code ${uploadResult.statusCode}`);
     }
@@ -8966,9 +9177,9 @@ const createCachingFunction = (storage, options = {}) => {
         const resolvedTimeoutMs = validateTimeoutMs(timeoutMs);
         let response;
         try {
-            response = yield exports.iD.post(url, payload.payload, {
+            response = yield exports.platform.post(url, payload.payload, {
                 PublicKeyId: transmissionKey.publicKeyId.toString(),
-                TransmissionKey: exports.iD.bytesToBase64(transmissionKey.encryptedKey),
+                TransmissionKey: exports.platform.bytesToBase64(transmissionKey.encryptedKey),
                 Authorization: authorizationHeader(payload)
             }, allowUnverifiedCertificate, resolvedTimeoutMs);
         }
@@ -9514,7 +9725,7 @@ __webpack_unused_export__ = setGlobalDispatcher
 __webpack_unused_export__ = getGlobalDispatcher
 
 const fetchImpl = (__nccwpck_require__(1183)/* .fetch */ .hd)
-__webpack_unused_export__ = async function fetch (init, options = undefined) {
+module.exports.fetch = async function fetch (init, options = undefined) {
   try {
     return await fetchImpl(init, options)
   } catch (err) {
@@ -37757,6 +37968,14 @@ module.exports = require("querystring");
 
 "use strict";
 module.exports = require("stream");
+
+/***/ },
+
+/***/ 8500
+(module) {
+
+"use strict";
+module.exports = require("timers/promises");
 
 /***/ },
 

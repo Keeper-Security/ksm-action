@@ -3,8 +3,11 @@ import * as core from '@actions/core'
 import type {KeeperRecord, KeeperSecrets} from '@keeper-security/secrets-manager-core'
 import {IKsmOperations, KsmAction} from '../src/main'
 
+const oidc = jest.requireActual<typeof import('../src/oidc-token')>('../src/oidc-token')
 const RECORD_UID = 'AAAAAAAAAAAAAAAAAAAAAA'
 const ID_TOKEN = 'synthetic.id.token'
+const REQUEST_URL = 'https://runner.invalid/oidc'
+const REQUEST_TOKEN = 'synthetic-runner-token'
 
 function oidcConfig(hostname: string): string {
     return Buffer.from(
@@ -47,7 +50,6 @@ function createLogger(config = oidcConfig('keepersecurity.com')) {
         setOutput: jest.fn(),
         exportVariable: jest.fn(),
         setFailed: jest.fn(),
-        getIDToken: jest.fn<(audience?: string) => Promise<string>>().mockResolvedValue(ID_TOKEN),
         getInput: jest.fn((name: string) => (name === 'keeper-secret-config' ? config : '')),
         getMultilineInput: jest.fn(() => [`${RECORD_UID}/field/login > LOGIN`]),
         getBooleanInput: jest.fn((_name: string) => false)
@@ -71,9 +73,12 @@ async function runAndGetOptions(logger: ReturnType<typeof createLogger>) {
 
 describe('OIDC authentication', () => {
     let logger: ReturnType<typeof createLogger>
+    let request: jest.SpiedFunction<typeof oidc.getGitHubIdToken>
 
     beforeEach(() => {
         logger = createLogger()
+        setRunnerOidcSettings(REQUEST_URL, REQUEST_TOKEN)
+        request = jest.spyOn(oidc, 'getGitHubIdToken').mockResolvedValue(ID_TOKEN)
     })
 
     afterEach(() => {
@@ -83,38 +88,41 @@ describe('OIDC authentication', () => {
     test('a config with authType oauth gets an oidcToken callback and the SDK has not asked for a token yet', async () => {
         const options = await runAndGetOptions(logger)
         expect(typeof options.oidcToken).toBe('function')
-        expect(logger.getIDToken).not.toHaveBeenCalled()
+        expect(request).not.toHaveBeenCalled()
     })
 
     test('each call of the callback requests a fresh GitHub ID token for https://<host> and masks it', async () => {
         const options = await runAndGetOptions(logger)
+        logger.setSecret.mockClear()
         const oidcToken = options.oidcToken as () => Promise<string>
         expect(await oidcToken()).toBe(ID_TOKEN)
         expect(await oidcToken()).toBe(ID_TOKEN)
-        expect(logger.getIDToken.mock.calls).toEqual([['https://keepersecurity.com'], ['https://keepersecurity.com']])
-        expect(logger.setSecret).toHaveBeenCalledWith(ID_TOKEN)
+        expect(request.mock.calls).toEqual([
+            [REQUEST_URL, REQUEST_TOKEN, 'https://keepersecurity.com'],
+            [REQUEST_URL, REQUEST_TOKEN, 'https://keepersecurity.com']
+        ])
+        expect(logger.setSecret.mock.calls).toEqual([[ID_TOKEN], [ID_TOKEN]])
     })
 
     test('Uses the Keeper host in the configuration for the audience', async () => {
         logger = createLogger(oidcConfig('keepersecurity.eu'))
         const options = await runAndGetOptions(logger)
         await (options.oidcToken as () => Promise<string>)()
-        expect(logger.getIDToken).toHaveBeenCalledWith('https://keepersecurity.eu')
+        expect(request).toHaveBeenCalledWith(REQUEST_URL, REQUEST_TOKEN, 'https://keepersecurity.eu')
     })
 
     test.each([
-        {setting: 'ACTIONS_ID_TOKEN_REQUEST_URL', url: '', token: 'synthetic-runner-token'},
-        {setting: 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', url: 'https://runner.invalid/oidc', token: ''}
+        {setting: 'ACTIONS_ID_TOKEN_REQUEST_URL', url: '', token: REQUEST_TOKEN},
+        {setting: 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', url: REQUEST_URL, token: ''}
     ])('Names id-token: write when $setting is missing', async ({setting, url, token}) => {
         setRunnerOidcSettings(url, token)
-        logger.getIDToken.mockRejectedValue(new Error(`Unable to get ${setting} env variable`))
         const options = await runAndGetOptions(logger)
         await expect((options.oidcToken as () => Promise<string>)()).rejects.toThrow('id-token: write')
+        expect(request).not.toHaveBeenCalled()
     })
 
     test('Names the GitHub OIDC service when the runner has the OIDC settings', async () => {
-        setRunnerOidcSettings('https://runner.invalid/oidc', 'synthetic-runner-token')
-        logger.getIDToken.mockRejectedValue(new Error('HTTP 502: synthetic request detail'))
+        request.mockRejectedValue(new Error('HTTP 502: synthetic request detail'))
         const options = await runAndGetOptions(logger)
 
         const tokenRequest = (options.oidcToken as () => Promise<string>)()
@@ -126,7 +134,6 @@ describe('OIDC authentication', () => {
 
     test.each([true, false])('Uses fail-on-store-error: %s when a token request fails', async failOnStoreError => {
         setRunnerOidcSettings('', '')
-        logger.getIDToken.mockRejectedValue(new Error('Unable to get ACTIONS_ID_TOKEN_REQUEST_URL env variable'))
         logger.getMultilineInput.mockReturnValue([`${RECORD_UID}/field/login < new-value`])
         logger.getBooleanInput.mockImplementation(name => name === 'fail-on-store-error' && failOnStoreError)
         const operations = createOperations()

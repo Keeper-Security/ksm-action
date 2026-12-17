@@ -26,7 +26,9 @@
   "license": "MIT",
   "dependencies": {
     "@actions/core": "^2.0.3",
-    "@keeper-security/secrets-manager-core": "18.1.0"
+    "@actions/http-client": "3.0.2",
+    "@keeper-security/secrets-manager-core": "18.1.0",
+    "undici": "6.29.1"
   },
   "devDependencies": {
     "@keeper-security/ncc-source": "file:tools/ncc-source",

@@ -16,7 +16,9 @@ import {
     uploadFile,
     SecretManagerOptions
 } from '@keeper-security/secrets-manager-core'
+import {KsmGatewayError, preserveKsmGatewayStatus} from './ksmGateway'
 import {canModifyFieldType, canCreateFieldType, validateFieldValue, checkRecordIntegrity, createRecordBackup, restoreRecordFromBackup, safeUpdateField} from './safeguards'
+import {getGitHubIdToken} from './oidc-token'
 
 enum DestinationType {
     output,
@@ -87,12 +89,25 @@ const parseKsmErrorResponse = (message: string): KsmErrorResponse | undefined =>
 
 type OidcAuthFailure = {type: KsmErrorType; summary: string; advice: string}
 
+const OIDC_CLIENT_ACCESS_ERRORS = new Set([
+    'Federated authentication is not available',
+    'Federated authentication is only allowed for general clients',
+    'Secrets Manager access is not allowed for this client'
+])
+
 const getOidcAuthFailure = (response: KsmErrorResponse | undefined): OidcAuthFailure | undefined => {
     if (response?.statusCode === 403 && response.message === 'Token is invalid') {
         return {
             type: KsmErrorType.INVALID_CONFIG,
             summary: 'Keeper rejected the OIDC token',
             advice: 'Check the issuer, subject and audience for this workflow.'
+        }
+    }
+    if (response?.statusCode === 403 && response.error === 'access_denied' && response.message && OIDC_CLIENT_ACCESS_ERRORS.has(response.message)) {
+        return {
+            type: KsmErrorType.INVALID_CONFIG,
+            summary: 'Keeper denied OIDC access for this client',
+            advice: 'Check the federated client settings with your Keeper administrator.'
         }
     }
     if (response?.statusCode === 500 && response.message === 'Unable to verify token') {
@@ -119,14 +134,15 @@ const oidcUnknownOutcomeCause = (response: KsmErrorResponse | undefined): string
     }
 }
 
-// The SDK reports a timeout as a KeeperError that has no timeout class and no outcome field.
-// It reports gateway pages and server error bodies as text.
-// So the action recognizes a failed write that can follow a commit on the Keeper server by the message or the error code.
-// Only a timeout names its request. A timed out read request, such as the read that the SDK makes before a create, says nothing about the write.
-// A reset or an error page during that read is reported too, because the error does not name the request. The report says "may".
+// The SDK reports timeouts, gateway pages, and server error bodies as text.
+// The action also keeps the HTTP status and identifies the request for OIDC gateway errors.
+// A read error that identifies the request does not make the outcome of a write unknown.
+// If the SDK error does not identify the request, report that Keeper may have applied the write.
 // The result is a short sentence for the log, or undefined when the error matches none of these cases.
 // Exported for tests.
 export const unknownOutcomeCause = (error: unknown): string | undefined => {
+    if (error instanceof KsmGatewayError) return error.isWriteRequest ? error.message : undefined
+
     const rawMessage = (error as Error)?.message
     const message = typeof rawMessage === 'string' ? rawMessage : ''
     const response = parseKsmErrorResponse(message)
@@ -270,15 +286,15 @@ export class KsmOperations implements IKsmOperations {
     }
 
     async updateSecret(options: SecretManagerOptions, record: KeeperRecord): Promise<void> {
-        return updateSecret(options, record)
+        return preserveKsmGatewayStatus(options, async () => updateSecret(options, record))
     }
 
     async createSecret(options: SecretManagerOptions, folderUid: string, recordData: Record<string, unknown>): Promise<string> {
-        return createSecret(options, folderUid, recordData)
+        return preserveKsmGatewayStatus(options, async () => createSecret(options, folderUid, recordData))
     }
 
     async uploadFile(options: SecretManagerOptions, record: KeeperRecord, file: KeeperFileUpload): Promise<string> {
-        return uploadFile(options, record, file, FILE_TRANSFER_TIMEOUT_MS)
+        return preserveKsmGatewayStatus(options, async () => uploadFile(options, record, file, FILE_TRANSFER_TIMEOUT_MS))
     }
 
     async downloadFile(file: KeeperFile): Promise<Uint8Array> {
@@ -960,14 +976,14 @@ export class KsmAction {
                 const audience = `https://${hostname}`
                 // The SDK requests a new token before each request attempt.
                 options.oidcToken = async () => {
+                    const {ACTIONS_ID_TOKEN_REQUEST_URL: requestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken} = process.env
+                    if (!requestUrl || !requestToken) {
+                        throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.')
+                    }
                     let token: string
                     try {
-                        token = await this.logger.getIDToken(audience)
+                        token = await getGitHubIdToken(requestUrl, requestToken, audience)
                     } catch {
-                        // Do not log the original error. It can contain request details.
-                        if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL || !process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-                            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.')
-                        }
                         throw new KsmActionError(KsmErrorType.NETWORK_ERROR, 'Unable to get an ID token from the GitHub OIDC service. Check GitHub Actions status.')
                     }
                     this.logger.setSecret(token)

@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 - KSM-1860 - Fixed error reporting for grouped store operations.
 - KSM-1994 - GitHub ID token requests now time out after 30 seconds, including retries.
 - KSM-1994 - Corrected OIDC error reporting for federated client access and for Keeper writes with an unknown outcome.
-- The workspace check for `file:` sources now rejects a directory next to the workspace whose name starts with the workspace name.
+- KSM-2057 - The workspace check for `file:` sources now rejects a directory next to the workspace whose name starts with the workspace name.
 
 ## [1.4.1]
 

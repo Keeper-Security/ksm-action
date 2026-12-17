@@ -93,8 +93,59 @@ const RECORD_UID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const CONNECTION_RESET_CODES = new Set(['ECONNRESET', 'EPIPE']);
 // Node uses this text when the socket closes before the TLS connection opens. The request has not left the client in that case.
 const TLS_NOT_ESTABLISHED = 'before secure TLS connection was established';
+const getErrorMessage = (error) => {
+    const message = error === null || error === void 0 ? void 0 : error.message;
+    return (typeof message === 'string' && message) || String(error) || 'Unknown error';
+};
+const parseKsmErrorResponse = (message) => {
+    // The SDK uses the same OIDC prefix for different error codes. Read the status, code, and message separately.
+    const oidc = /^The server rejected the OIDC request \(HTTP (\d{3}), ([^)]+)\)(?:: ([\s\S]*))?\. The SDK sent the token from [^.]+\.$/.exec(message);
+    if (oidc) {
+        return { statusCode: Number(oidc[1]), error: oidc[2], message: oidc[3] };
+    }
+    if (!message.startsWith('{'))
+        return;
+    try {
+        const { error, message: detail } = JSON.parse(message);
+        return { error: typeof error === 'string' ? error : undefined, message: typeof detail === 'string' ? detail : undefined };
+    }
+    catch (_a) {
+        // The response is not JSON. Use its text instead.
+        return undefined;
+    }
+};
+const getOidcAuthFailure = (response) => {
+    if ((response === null || response === void 0 ? void 0 : response.statusCode) === 403 && response.message === 'Token is invalid') {
+        return {
+            type: KsmErrorType.INVALID_CONFIG,
+            summary: 'Keeper rejected the OIDC token',
+            advice: 'Check the issuer, subject and audience for this workflow.'
+        };
+    }
+    if ((response === null || response === void 0 ? void 0 : response.statusCode) === 500 && response.message === 'Unable to verify token') {
+        return {
+            type: KsmErrorType.NETWORK_ERROR,
+            summary: 'Keeper could not verify the OIDC token',
+            advice: 'Check that Keeper can read the signing keys from the identity provider.'
+        };
+    }
+};
+const handleOidcAuthFailure = (failure, errorMessage, logger) => {
+    logger.error(`❌ ${failure.summary}`);
+    throw new KsmActionError(failure.type, `${failure.summary}. ${failure.advice} ${errorMessage}`, { originalError: errorMessage });
+};
+const oidcUnknownOutcomeCause = (response) => {
+    if ((response === null || response === void 0 ? void 0 : response.statusCode) === undefined || getOidcAuthFailure(response))
+        return;
+    if (response.statusCode === 502 || response.statusCode === 504) {
+        return `Keeper replied with HTTP ${response.statusCode}.`;
+    }
+    if (response.statusCode >= 500 && response.error === 'unknown') {
+        return 'Keeper replied with an unknown server error.';
+    }
+};
 // The SDK reports a timeout as a KeeperError that has no timeout class and no outcome field.
-// It reports gateway pages and server error bodies as plain errors whose message is the raw text.
+// It reports gateway pages and server error bodies as text.
 // So the action recognizes a failed write that can follow a commit on the Keeper server by the message or the error code.
 // Only a timeout names its request. A timed out read request, such as the read that the SDK makes before a create, says nothing about the write.
 // A reset or an error page during that read is reported too, because the error does not name the request. The report says "may".
@@ -103,6 +154,10 @@ const TLS_NOT_ESTABLISHED = 'before secure TLS connection was established';
 const unknownOutcomeCause = (error) => {
     const rawMessage = error === null || error === void 0 ? void 0 : error.message;
     const message = typeof rawMessage === 'string' ? rawMessage : '';
+    const response = parseKsmErrorResponse(message);
+    if ((response === null || response === void 0 ? void 0 : response.statusCode) !== undefined) {
+        return oidcUnknownOutcomeCause(response);
+    }
     const timeout = /Request to (\S+) timed out after (\d+)ms/.exec(message);
     if (timeout) {
         return /\/sm\/v1\/get_(secret|folders)$/.test(timeout[1]) ? undefined : `The request timed out after ${timeout[2]}ms.`;
@@ -115,15 +170,8 @@ const unknownOutcomeCause = (error) => {
     if (gateway) {
         return `Keeper replied with HTTP ${gateway[1]}.`;
     }
-    if (message.startsWith('{')) {
-        try {
-            if (JSON.parse(message).error === 'unknown') {
-                return 'Keeper replied with an unknown server error.';
-            }
-        }
-        catch (_a) {
-            // Not JSON, so the message holds no server error code
-        }
+    if ((response === null || response === void 0 ? void 0 : response.error) === 'unknown') {
+        return 'Keeper replied with an unknown server error.';
     }
     return undefined;
 };
@@ -328,33 +376,30 @@ const getRecordUids = (inputs) => {
 };
 exports.getRecordUids = getRecordUids;
 const handleKsmError = (error, operation, notation, logger = core, context = {}) => {
-    var _a, _b;
-    const errorMessage = (error === null || error === void 0 ? void 0 : error.message) || String(error) || 'Unknown error';
-    // Try to parse JSON error responses from KSM API
-    let errorObj = null;
-    try {
-        errorObj = typeof errorMessage === 'string' && errorMessage.startsWith('{') ? JSON.parse(errorMessage) : null;
+    var _a, _b, _c, _d;
+    const errorMessage = getErrorMessage(error);
+    if (error instanceof KsmActionError) {
+        logger.error(`❌ Failed to ${operation} ${notation}: ${errorMessage}`);
+        throw error;
     }
-    catch (_c) {
-        // Not JSON, continue with string matching
+    const errorObj = parseKsmErrorResponse(errorMessage);
+    const oidcAuthFailure = getOidcAuthFailure(errorObj);
+    if (oidcAuthFailure) {
+        return handleOidcAuthFailure(oidcAuthFailure, errorMessage, logger);
     }
-    // The SDK reports a refused OIDC token as access_denied. Without this early return the text match
-    // below would send the user to the shared-folder settings, which is not where the fix is.
-    if (errorMessage.includes('rejected the OIDC request')) {
-        logger.error(`❌ Keeper rejected the OIDC token for ${notation}`);
-        logger.error(`   Check the federated client in Keeper: the issuer, the subject (the sub claim, which changes with the environment name), and the audience.`);
-        throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Keeper rejected the OIDC token. Check that the issuer, subject and audience of the federated client match this workflow. ${errorMessage}`, { originalError: errorMessage });
-    }
+    // For OIDC replies, use the status and code to detect an unknown outcome before matching the message text.
+    const oidcOutcomeCause = oidcUnknownOutcomeCause(errorObj);
+    const matchText = ((errorObj === null || errorObj === void 0 ? void 0 : errorObj.statusCode) === undefined ? errorMessage : `${(_a = errorObj.error) !== null && _a !== void 0 ? _a : ''} ${(_b = errorObj.message) !== null && _b !== void 0 ? _b : ''}`).toLowerCase();
     // Check for permission errors - both JSON and string formats
     const isPermissionError = (errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'access_denied' ||
-        ((_a = errorObj === null || errorObj === void 0 ? void 0 : errorObj.message) === null || _a === void 0 ? void 0 : _a.includes('not editable')) ||
-        errorMessage.toLowerCase().includes('permission') ||
-        errorMessage.toLowerCase().includes('access denied') ||
-        errorMessage.toLowerCase().includes('access_denied') ||
-        errorMessage.toLowerCase().includes('unauthorized') ||
-        errorMessage.toLowerCase().includes('forbidden') ||
-        errorMessage.toLowerCase().includes('not editable');
-    if (isPermissionError) {
+        ((_c = errorObj === null || errorObj === void 0 ? void 0 : errorObj.message) === null || _c === void 0 ? void 0 : _c.includes('not editable')) ||
+        matchText.includes('permission') ||
+        matchText.includes('access denied') ||
+        matchText.includes('access_denied') ||
+        matchText.includes('unauthorized') ||
+        matchText.includes('forbidden') ||
+        matchText.includes('not editable');
+    if (!oidcOutcomeCause && isPermissionError) {
         logger.error(`❌ Permission Denied: You don't have write access to ${notation}`);
         logger.error(`   KSM application needs edit permissions for the shared folder.`);
         logger.error(`   Contact your Keeper administrator or KSM application owner.`);
@@ -362,8 +407,8 @@ const handleKsmError = (error, operation, notation, logger = core, context = {})
         throw new KsmActionError(KsmErrorType.PERMISSION_DENIED, `Permission denied when trying to ${operation} ${notation}. ${friendlyMessage}`, { originalError: errorMessage });
     }
     // Check for sync errors
-    const isSyncError = errorMessage.toLowerCase().includes('out of sync') || (errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'sync_required' || ((_b = errorObj === null || errorObj === void 0 ? void 0 : errorObj.message) === null || _b === void 0 ? void 0 : _b.includes('out of sync'));
-    if (isSyncError) {
+    const isSyncError = matchText.includes('out of sync') || (errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'sync_required' || ((_d = errorObj === null || errorObj === void 0 ? void 0 : errorObj.message) === null || _d === void 0 ? void 0 : _d.includes('out of sync'));
+    if (!oidcOutcomeCause && isSyncError) {
         logger.warning(`⚠️ Record out of sync: ${notation}`);
         logger.warning(`   Attempting to refresh and retry...`);
         // Throw a special error type that we can catch and retry
@@ -371,16 +416,15 @@ const handleKsmError = (error, operation, notation, logger = core, context = {})
     }
     // A create cannot fail because a record is missing. The SDK names the folder in these errors
     // ("folder key for X not found"), so matching the text here would hide the real cause.
-    const isNotFoundError = operation !== 'create' &&
-        ((errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist'));
-    if (isNotFoundError) {
+    const isNotFoundError = operation !== 'create' && ((errorObj === null || errorObj === void 0 ? void 0 : errorObj.error) === 'record_not_found' || matchText.includes('not found') || matchText.includes('does not exist'));
+    if (!oidcOutcomeCause && isNotFoundError) {
         logger.error(`❌ Record Not Found: ${notation}`);
         logger.error(`   The record or field you're trying to update doesn't exist.`);
         throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record or field not found: ${notation}`, { originalError: errorMessage });
     }
     // A write that lost its reply may still have been applied by Keeper
     const describeOutcome = OUTCOME_UNKNOWN_MESSAGES.get(operation);
-    const unknownCause = describeOutcome ? (0, exports.unknownOutcomeCause)(error) : undefined;
+    const unknownCause = describeOutcome ? (oidcOutcomeCause !== null && oidcOutcomeCause !== void 0 ? oidcOutcomeCause : (0, exports.unknownOutcomeCause)(error)) : undefined;
     if (describeOutcome && unknownCause) {
         logger.error(`❌ Failed to ${operation} ${notation}: ${errorMessage}`);
         throw new KsmActionError(KsmErrorType.OUTCOME_UNKNOWN, describeOutcome(unknownCause, context), { originalError: errorMessage });
@@ -590,17 +634,17 @@ class KsmAction {
             }
         });
     }
-    // Only a refused OIDC token is routed through handleKsmError here. Sending every retrieve error there would
-    // relabel permission and not-found errors on a path that has never done that.
+    // Add instructions for known OIDC authentication failures. Keep other retrieve errors unchanged.
     getSecretsForRetrieve(options, filter) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a;
             try {
                 return yield this.ksmOps.getSecrets(options, filter);
             }
             catch (error) {
-                if (((_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : '').includes('rejected the OIDC request')) {
-                    return handleKsmError(error, 'retrieve', 'the retrieve request', this.logger);
+                const message = getErrorMessage(error);
+                const oidcAuthFailure = getOidcAuthFailure(parseKsmErrorResponse(message));
+                if (oidcAuthFailure) {
+                    return handleOidcAuthFailure(oidcAuthFailure, message, this.logger);
                 }
                 throw error;
             }
@@ -608,6 +652,7 @@ class KsmAction {
     }
     runStoreGroup(options_1, ops_1) {
         return __awaiter(this, arguments, void 0, function* (options, ops, retryCount = 0) {
+            var _a;
             const pending = new Set(ops);
             const failures = [];
             const fail = (inputs, error) => {
@@ -712,8 +757,11 @@ class KsmAction {
                     catch (error) {
                         // Restore only the local copy. Keeper can have applied the update.
                         (0, safeguards_1.restoreRecordFromBackup)(record, backup);
-                        const errorMessage = (error === null || error === void 0 ? void 0 : error.message) || String(error);
-                        const isSyncError = errorMessage.toLowerCase().includes('out of sync');
+                        const errorMessage = getErrorMessage(error);
+                        const response = parseKsmErrorResponse(errorMessage);
+                        const isSyncError = (response === null || response === void 0 ? void 0 : response.statusCode) === undefined
+                            ? errorMessage.toLowerCase().includes('out of sync')
+                            : !oidcUnknownOutcomeCause(response) && (response.error === 'sync_required' || ((_a = response.message) === null || _a === void 0 ? void 0 : _a.toLowerCase().includes('out of sync')));
                         const input = appliedOps[0].input;
                         if (!isSyncError || attempt >= maxRetries) {
                             handleKsmError(error, 'update', input.notation, this.logger, { recordUid: record.recordUid });
@@ -839,17 +887,19 @@ class KsmAction {
                 };
                 if ((yield storage.getString('authType')) === 'oauth') {
                     const hostname = yield storage.getString('hostname');
-                    const audience = this.logger.getInput('oidc-audience') || `https://${hostname}`;
-                    // GitHub ID tokens expire in minutes, so the SDK asks for a fresh one on every request attempt.
+                    const audience = `https://${hostname}`;
+                    // The SDK requests a new token before each request attempt.
                     options.oidcToken = () => __awaiter(this, void 0, void 0, function* () {
                         let token;
                         try {
                             token = yield this.logger.getIDToken(audience);
                         }
                         catch (_a) {
-                            // Do not use the word "permission" here: handleKsmError classifies on it and would
-                            // report a folder write-access problem. Do not echo the cause: it can carry request details.
-                            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job so the runner can issue OIDC tokens.');
+                            // Do not log the original error. It can contain request details.
+                            if (!process.env.ACTIONS_ID_TOKEN_REQUEST_URL || !process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+                                throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.');
+                            }
+                            throw new KsmActionError(KsmErrorType.NETWORK_ERROR, 'Unable to get an ID token from the GitHub OIDC service. Check GitHub Actions status.');
                         }
                         this.logger.setSecret(token);
                         return token;

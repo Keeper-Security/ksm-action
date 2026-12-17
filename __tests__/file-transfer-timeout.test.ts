@@ -30,8 +30,7 @@ const V133_INPUTS = [
     'new-record-type',
     'fail-on-store-error',
     'allow-empty-values',
-    'max-throttle-wait-seconds',
-    'oidc-audience'
+    'max-throttle-wait-seconds'
 ]
 
 function createRecord(): KeeperRecord {

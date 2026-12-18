@@ -10,9 +10,10 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - KSM-1989 - Updated `@keeper-security/secrets-manager-core` to 18.1.0 and rebuilt the action. Workflows that use `@v1` stay on version 1.4.1.
 - KSM-1990 - Records in directly shared NSF folders now work with retrieve, store, `create-if-missing`, and file upload and download. Each NSF folder needs its own direct share.
-- KSM-1991 - **BREAKING** `create-if-missing` now fails before it creates a record if the target folder is not found. Set `folder-uid` to an editable shared folder, or to a directly shared NSF folder that has at least one record.
-- KSM-1860 - **BREAKING** The step now fails when a store operation fails. Set `fail-on-store-error` to `false` to keep the old behavior.
-- KSM-1860 - **BREAKING** Date fields require ISO 8601 values, and `create-if-missing` validates every field before it creates the record. Upload files in a separate step after the record exists.
+- KSM-1989 - **BREAKING** A title lookup can now match records in directly shared NSF folders, so it can return a different record when titles repeat. Use record UIDs in your `secrets` input.
+- KSM-1991 - `create-if-missing` now fails before it creates a record if the target folder is not found. Set `folder-uid` to an editable shared folder, or to a directly shared NSF folder that has at least one record.
+- KSM-1860 - The step now fails when a store operation fails. Set `fail-on-store-error` to `false` to keep the old behavior.
+- KSM-1860 - Date fields require ISO 8601 values, and `create-if-missing` validates every field before it creates the record. Upload files in a separate step after the record exists.
 
 ### Fixed
 - KSM-1797 - Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs.

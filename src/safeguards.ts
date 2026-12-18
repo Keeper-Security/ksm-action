@@ -370,9 +370,16 @@ function isValidUrl(url: string): boolean {
 }
 
 function isValidDate(date: string): boolean {
-    // Check ISO 8601 format
-    const d = new Date(date)
-    return !isNaN(d.getTime())
+    const match = /^(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(date)
+    if (!match) return false
+
+    const [, day, time, offset] = match
+    // Check the time without using the runner's time zone.
+    if (time && Number.isNaN(Date.parse(offset ? date : `${date}Z`))) return false
+
+    // Check the calendar date without applying the time or offset.
+    const calendarDate = new Date(`${day}T00:00:00Z`)
+    return !Number.isNaN(calendarDate.getTime()) && calendarDate.toISOString().slice(0, 10) === day
 }
 
 function getRequiredFieldsForType(recordType: string): string[] {

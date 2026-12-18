@@ -21,6 +21,7 @@ const FAKE_CONFIG = Buffer.from(
 
 const SCENARIOS = {
     output: [`${RECORD_UID}/field/password > PASSWORD`],
+    titleOutput: [`${RECORD_UID}/title > metadata/field/report<2`],
     environment: [`${RECORD_UID}/field/login > env:SMOKE_LOGIN`],
     relativeFile: [`${RECORD_UID}/field/password > file:password.txt`],
     attachment: [`${RECORD_UID}/file/fixture.bin > file:attachment.bin`],

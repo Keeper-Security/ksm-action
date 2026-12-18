@@ -16,7 +16,9 @@ import {
     uploadFile,
     SecretManagerOptions
 } from '@keeper-security/secrets-manager-core'
+import {KsmGatewayError, preserveKsmGatewayStatus} from './ksmGateway'
 import {canModifyFieldType, canCreateFieldType, validateFieldValue, checkRecordIntegrity, createRecordBackup, restoreRecordFromBackup, safeUpdateField} from './safeguards'
+import {getGitHubIdToken} from './oidc-token'
 
 enum DestinationType {
     output,
@@ -62,16 +64,91 @@ const CONNECTION_RESET_CODES = new Set(['ECONNRESET', 'EPIPE'])
 // Node uses this text when the socket closes before the TLS connection opens. The request has not left the client in that case.
 const TLS_NOT_ESTABLISHED = 'before secure TLS connection was established'
 
-// The SDK reports a timeout as a KeeperError that has no timeout class and no outcome field.
-// It reports gateway pages and server error bodies as plain errors whose message is the raw text.
-// So the action recognizes a failed write that can follow a commit on the Keeper server by the message or the error code.
-// Only a timeout names its request. A timed out read request, such as the read that the SDK makes before a create, says nothing about the write.
-// A reset or an error page during that read is reported too, because the error does not name the request. The report says "may".
+type KsmErrorResponse = {statusCode?: number; error?: string; message?: string}
+
+const getErrorMessage = (error: unknown): string => {
+    const message = (error as Error)?.message
+    return (typeof message === 'string' && message) || String(error) || 'Unknown error'
+}
+
+const parseKsmErrorResponse = (message: string): KsmErrorResponse | undefined => {
+    // The SDK uses the same OIDC prefix for different error codes. Read the status, code, and message separately.
+    const oidc = /^The server rejected the OIDC request \(HTTP (\d{3}), ([^)]+)\)(?:: ([\s\S]*))?\. The SDK sent the token from [^.]+\.$/.exec(message)
+    if (oidc) {
+        return {statusCode: Number(oidc[1]), error: oidc[2], message: oidc[3]}
+    }
+    if (!message.startsWith('{')) return
+    try {
+        const {error, message: detail} = JSON.parse(message) as {error?: unknown; message?: unknown}
+        return {error: typeof error === 'string' ? error : undefined, message: typeof detail === 'string' ? detail : undefined}
+    } catch {
+        // The response is not JSON. Use its text instead.
+        return undefined
+    }
+}
+
+type OidcAuthFailure = {type: KsmErrorType; summary: string; advice: string}
+
+const OIDC_CLIENT_ACCESS_ERRORS = new Set([
+    'Federated authentication is not available',
+    'Federated authentication is only allowed for general clients',
+    'Secrets Manager access is not allowed for this client'
+])
+
+const getOidcAuthFailure = (response: KsmErrorResponse | undefined): OidcAuthFailure | undefined => {
+    if (response?.statusCode === 403 && response.message === 'Token is invalid') {
+        return {
+            type: KsmErrorType.INVALID_CONFIG,
+            summary: 'Keeper rejected the OIDC token',
+            advice: 'Check the issuer, subject and audience for this workflow.'
+        }
+    }
+    if (response?.statusCode === 403 && response.error === 'access_denied' && response.message && OIDC_CLIENT_ACCESS_ERRORS.has(response.message)) {
+        return {
+            type: KsmErrorType.INVALID_CONFIG,
+            summary: 'Keeper denied OIDC access for this client',
+            advice: 'Check the federated client settings with your Keeper administrator.'
+        }
+    }
+    if (response?.statusCode === 500 && response.message === 'Unable to verify token') {
+        return {
+            type: KsmErrorType.NETWORK_ERROR,
+            summary: 'Keeper could not verify the OIDC token',
+            advice: 'Check that Keeper can read the signing keys from the identity provider.'
+        }
+    }
+}
+
+const handleOidcAuthFailure = (failure: OidcAuthFailure, errorMessage: string, logger: typeof core): never => {
+    logger.error(`❌ ${failure.summary}`)
+    throw new KsmActionError(failure.type, `${failure.summary}. ${failure.advice} ${errorMessage}`, {originalError: errorMessage})
+}
+
+const oidcUnknownOutcomeCause = (response: KsmErrorResponse | undefined): string | undefined => {
+    if (response?.statusCode === undefined || getOidcAuthFailure(response)) return
+    if (response.statusCode === 502 || response.statusCode === 504) {
+        return `Keeper replied with HTTP ${response.statusCode}.`
+    }
+    if (response.statusCode >= 500 && response.error === 'unknown') {
+        return 'Keeper replied with an unknown server error.'
+    }
+}
+
+// The SDK reports timeouts, gateway pages, and server error bodies as text.
+// The action also keeps the HTTP status and identifies the request for OIDC gateway errors.
+// A read error that identifies the request does not make the outcome of a write unknown.
+// If the SDK error does not identify the request, report that Keeper may have applied the write.
 // The result is a short sentence for the log, or undefined when the error matches none of these cases.
 // Exported for tests.
 export const unknownOutcomeCause = (error: unknown): string | undefined => {
+    if (error instanceof KsmGatewayError) return error.isWriteRequest ? error.message : undefined
+
     const rawMessage = (error as Error)?.message
     const message = typeof rawMessage === 'string' ? rawMessage : ''
+    const response = parseKsmErrorResponse(message)
+    if (response?.statusCode !== undefined) {
+        return oidcUnknownOutcomeCause(response)
+    }
 
     const timeout = /Request to (\S+) timed out after (\d+)ms/.exec(message)
     if (timeout) {
@@ -88,14 +165,8 @@ export const unknownOutcomeCause = (error: unknown): string | undefined => {
         return `Keeper replied with HTTP ${gateway[1]}.`
     }
 
-    if (message.startsWith('{')) {
-        try {
-            if ((JSON.parse(message) as {error?: unknown}).error === 'unknown') {
-                return 'Keeper replied with an unknown server error.'
-            }
-        } catch {
-            // Not JSON, so the message holds no server error code
-        }
+    if (response?.error === 'unknown') {
+        return 'Keeper replied with an unknown server error.'
     }
 
     return undefined
@@ -185,6 +256,14 @@ type SecretsInput = {
     operationType: OperationType
 }
 
+type StoreOperation = {input: SecretsInput; value: string}
+type StoreFailure = {inputs: SecretsInput[]; error: KsmActionError}
+type StoreResult = {failures: StoreFailure[]; groupError?: KsmActionError; terminalError?: KsmActionError}
+
+type StoreField = {type: string; value: string[]}
+type StoreFields = {fields: StoreField[]; custom?: StoreField[]}
+type NewRecordData = StoreFields & {title: string; type: string}
+
 // Interface for testable KSM operations
 export interface IKsmOperations {
     getSecrets(options: SecretManagerOptions, filter?: string[]): Promise<KeeperSecrets>
@@ -207,15 +286,15 @@ export class KsmOperations implements IKsmOperations {
     }
 
     async updateSecret(options: SecretManagerOptions, record: KeeperRecord): Promise<void> {
-        return updateSecret(options, record)
+        return preserveKsmGatewayStatus(options, async () => updateSecret(options, record))
     }
 
     async createSecret(options: SecretManagerOptions, folderUid: string, recordData: Record<string, unknown>): Promise<string> {
-        return createSecret(options, folderUid, recordData)
+        return preserveKsmGatewayStatus(options, async () => createSecret(options, folderUid, recordData))
     }
 
     async uploadFile(options: SecretManagerOptions, record: KeeperRecord, file: KeeperFileUpload): Promise<string> {
-        return uploadFile(options, record, file, FILE_TRANSFER_TIMEOUT_MS)
+        return preserveKsmGatewayStatus(options, async () => uploadFile(options, record, file, FILE_TRANSFER_TIMEOUT_MS))
     }
 
     async downloadFile(file: KeeperFile): Promise<Uint8Array> {
@@ -242,28 +321,23 @@ export function serializeValue(value: unknown): string {
 }
 
 const parseInput = (text: string): [string, string, OperationType] => {
-    // Scan notation sections before the input value.
-    const selectorRe = /\/(?:field|file|custom_field)\//gi
-    let lastSelectorEnd = -1
-    let operatorIndex = -1
-    let selectorExec: RegExpExecArray | null
-    while ((selectorExec = selectorRe.exec(text)) !== null) {
-        if (operatorIndex < 0) {
-            const selectorEnd = selectorExec.index + selectorExec[0].length
-            const opOffset = text.substring(selectorEnd).search(/[<>]/)
-            if (opOffset < 0) break
-            operatorIndex = selectorEnd + opOffset
-        }
-        if (selectorExec.index > operatorIndex) break
-        lastSelectorEnd = selectorExec.index + selectorExec[0].length
+    const prefix = 'keeper://'
+    let recordEnd = text.slice(0, prefix.length).toLowerCase() === prefix ? prefix.length : 0
+    // Find the first unescaped slash after the prefix.
+    while (recordEnd < text.length && text[recordEnd] !== '/') {
+        recordEnd += text[recordEnd] === '\\' ? 2 : 1
     }
-    if (lastSelectorEnd >= 0 && text[operatorIndex] === '<') {
+
+    // Only the selector after the record part can start a store. Its first operator must be <.
+    const storeMatch = /^\/(?:field|custom_field|file)\/[^<>]*</i.exec(text.slice(recordEnd))
+    if (storeMatch) {
+        const operatorIndex = recordEnd + storeMatch[0].length - 1
         const notation = text.substring(0, operatorIndex).trimEnd()
         const source = stripQuotes(text.substring(operatorIndex + 1).trim())
         return [notation, source, OperationType.store]
     }
 
-    // Check for retrieve operation (>)
+    // Use the last > for a retrieve.
     const retrieveIndex = text.lastIndexOf('>')
     if (retrieveIndex > 0) {
         const notation = text.substring(0, retrieveIndex).trim()
@@ -292,7 +366,8 @@ export const parseSecretsInputs = (inputs: string[]): SecretsInput[] => {
         try {
             const parsedNotation = parseNotation(notation)
             uid = parsedNotation[1].text ? parsedNotation[1].text[0] : ''
-            selector = parsedNotation[2].text ? parsedNotation[2].text[0] : ''
+            // Lowercase the selector only. The notation keeps its case because field types such as birthDate are case-sensitive.
+            selector = parsedNotation[2].text ? parsedNotation[2].text[0].toLowerCase() : ''
         } catch (error) {
             // parseNotation error messages contain no input text. Do not add the input line or notation here.
             core.error(`${entry}: ${error instanceof Error ? error.message : 'Failed to parse KSM notation'}`)
@@ -341,29 +416,34 @@ export const getRecordUids = (inputs: SecretsInput[]): string[] => {
     return Array.from(set)
 }
 
-const handleKsmError = (error: unknown, operation: string, notation: string, logger: typeof core = core, context: OutcomeContext = {}): void => {
-    const errorMessage = (error as Error)?.message || String(error) || 'Unknown error'
-
-    // Try to parse JSON error responses from KSM API
-    let errorObj: {error?: string; message?: string} | null = null
-    try {
-        errorObj = typeof errorMessage === 'string' && errorMessage.startsWith('{') ? JSON.parse(errorMessage) : null
-    } catch {
-        // Not JSON, continue with string matching
+const handleKsmError = (error: unknown, operation: string, notation: string, logger: typeof core = core, context: OutcomeContext = {}): never => {
+    const errorMessage = getErrorMessage(error)
+    if (error instanceof KsmActionError) {
+        logger.error(`❌ Failed to ${operation} ${notation}: ${errorMessage}`)
+        throw error
     }
+
+    const errorObj = parseKsmErrorResponse(errorMessage)
+    const oidcAuthFailure = getOidcAuthFailure(errorObj)
+    if (oidcAuthFailure) {
+        return handleOidcAuthFailure(oidcAuthFailure, errorMessage, logger)
+    }
+    // For OIDC replies, use the status and code to detect an unknown outcome before matching the message text.
+    const oidcOutcomeCause = oidcUnknownOutcomeCause(errorObj)
+    const matchText = (errorObj?.statusCode === undefined ? errorMessage : `${errorObj.error ?? ''} ${errorObj.message ?? ''}`).toLowerCase()
 
     // Check for permission errors - both JSON and string formats
     const isPermissionError =
         errorObj?.error === 'access_denied' ||
         errorObj?.message?.includes('not editable') ||
-        errorMessage.toLowerCase().includes('permission') ||
-        errorMessage.toLowerCase().includes('access denied') ||
-        errorMessage.toLowerCase().includes('access_denied') ||
-        errorMessage.toLowerCase().includes('unauthorized') ||
-        errorMessage.toLowerCase().includes('forbidden') ||
-        errorMessage.toLowerCase().includes('not editable')
+        matchText.includes('permission') ||
+        matchText.includes('access denied') ||
+        matchText.includes('access_denied') ||
+        matchText.includes('unauthorized') ||
+        matchText.includes('forbidden') ||
+        matchText.includes('not editable')
 
-    if (isPermissionError) {
+    if (!oidcOutcomeCause && isPermissionError) {
         logger.error(`❌ Permission Denied: You don't have write access to ${notation}`)
         logger.error(`   KSM application needs edit permissions for the shared folder.`)
         logger.error(`   Contact your Keeper administrator or KSM application owner.`)
@@ -373,19 +453,20 @@ const handleKsmError = (error: unknown, operation: string, notation: string, log
     }
 
     // Check for sync errors
-    const isSyncError = errorMessage.toLowerCase().includes('out of sync') || errorObj?.error === 'sync_required' || errorObj?.message?.includes('out of sync')
+    const isSyncError = matchText.includes('out of sync') || errorObj?.error === 'sync_required' || errorObj?.message?.includes('out of sync')
 
-    if (isSyncError) {
+    if (!oidcOutcomeCause && isSyncError) {
         logger.warning(`⚠️ Record out of sync: ${notation}`)
         logger.warning(`   Attempting to refresh and retry...`)
         // Throw a special error type that we can catch and retry
         throw new KsmActionError(KsmErrorType.NETWORK_ERROR, `Record out of sync: ${notation}. Retry needed.`, {originalError: errorMessage, retryable: true})
     }
 
-    // Check for not found errors
-    const isNotFoundError = errorObj?.error === 'record_not_found' || errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('does not exist')
+    // A create cannot fail because a record is missing. The SDK names the folder in these errors
+    // ("folder key for X not found"), so matching the text here would hide the real cause.
+    const isNotFoundError = operation !== 'create' && (errorObj?.error === 'record_not_found' || matchText.includes('not found') || matchText.includes('does not exist'))
 
-    if (isNotFoundError) {
+    if (!oidcOutcomeCause && isNotFoundError) {
         logger.error(`❌ Record Not Found: ${notation}`)
         logger.error(`   The record or field you're trying to update doesn't exist.`)
 
@@ -394,7 +475,7 @@ const handleKsmError = (error: unknown, operation: string, notation: string, log
 
     // A write that lost its reply may still have been applied by Keeper
     const describeOutcome = OUTCOME_UNKNOWN_MESSAGES.get(operation)
-    const unknownCause = describeOutcome ? unknownOutcomeCause(error) : undefined
+    const unknownCause = describeOutcome ? (oidcOutcomeCause ?? unknownOutcomeCause(error)) : undefined
     if (describeOutcome && unknownCause) {
         logger.error(`❌ Failed to ${operation} ${notation}: ${errorMessage}`)
         throw new KsmActionError(KsmErrorType.OUTCOME_UNKNOWN, describeOutcome(unknownCause, context), {originalError: errorMessage})
@@ -414,7 +495,9 @@ export class KsmAction {
     private validateFilePath(filePath: string): string {
         const resolvedPath = path.resolve(filePath)
         const workspaceDir = process.env.GITHUB_WORKSPACE || process.cwd()
-        if (!resolvedPath.startsWith(path.resolve(workspaceDir))) {
+        // A plain startsWith also accepts a sibling such as /work/repo-evil for the workspace /work/repo.
+        const relativePath = path.relative(path.resolve(workspaceDir), resolvedPath)
+        if (relativePath === '..' || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
             throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `File path must be within the workspace directory: ${filePath}`)
         }
         return resolvedPath
@@ -524,7 +607,11 @@ export class KsmAction {
         return error as Error
     }
 
-    private updateRecordField(record: KeeperRecord, input: SecretsInput, value: string): void {
+    private applyStoreField(data: StoreFields, input: SecretsInput, value: string): void {
+        if (input.selector === 'file') {
+            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'File uploads require an existing record. Create the record before you upload the file.')
+        }
+
         const fieldType = this.extractFieldType(input.notation)
 
         // Validate field type can be modified
@@ -549,23 +636,9 @@ export class KsmAction {
             this.logger.warning(`[${fieldPath}] ${warning}`)
         }
 
-        // Get or initialize the fields array
-        const fields = input.selector === 'field' ? record.data.fields : record.data.custom
-
-        if (!fields) {
-            if (input.selector === 'field') {
-                record.data.fields = []
-            } else {
-                record.data.custom = []
-            }
-        }
-
-        // Use safe update method
-        const targetFields = input.selector === 'field' ? record.data.fields : record.data.custom
-
-        // Allow creation of standard fields like notes, text, etc.
-        const allowCreate = canCreateFieldType(fieldType)
-        const result = safeUpdateField(targetFields, fieldType, value, allowCreate)
+        const target = input.selector === 'field' ? 'fields' : 'custom'
+        const targetFields = (data[target] ||= [])
+        const result = safeUpdateField(targetFields, fieldType, value, canCreateFieldType(fieldType))
 
         if (!result.success) {
             throw new KsmActionError(KsmErrorType.FIELD_NOT_FOUND, result.error || `Failed to update field '${fieldType}'`)
@@ -625,48 +698,108 @@ export class KsmAction {
             }
         } catch (error) {
             handleKsmError(error, 'upload file to', record.recordUid || 'record', this.logger, {recordUid: record.recordUid})
-            throw error
         }
     }
 
     async storeFieldsForRecord(options: SecretManagerOptions, ops: SecretsInput[], retryCount = 0): Promise<void> {
+        const {failures, groupError, terminalError} = await this.runStoreGroup(options, ops, retryCount)
+        const error = terminalError ?? groupError ?? failures[0]?.error
+        if (error) throw error
+    }
+
+    private async getStoreRecord(options: SecretManagerOptions, input: SecretsInput): Promise<KeeperRecord | undefined> {
         try {
-            // Resolve all source values upfront so masking and empty-value checks happen before any API calls
-            const resolvedOps: {input: SecretsInput; value: string}[] = []
+            return (await this.ksmOps.getSecrets(options, [input.uid])).records[0]
+        } catch (error) {
+            return handleKsmError(error, 'retrieve', input.notation, this.logger)
+        }
+    }
+
+    // Add instructions for known OIDC authentication failures. Keep other retrieve errors unchanged.
+    private async getSecretsForRetrieve(options: SecretManagerOptions, filter?: string[]): Promise<KeeperSecrets> {
+        try {
+            return await this.ksmOps.getSecrets(options, filter)
+        } catch (error) {
+            const message = getErrorMessage(error)
+            const oidcAuthFailure = getOidcAuthFailure(parseKsmErrorResponse(message))
+            if (oidcAuthFailure) {
+                return handleOidcAuthFailure(oidcAuthFailure, message, this.logger)
+            }
+            throw error
+        }
+    }
+
+    private async runStoreGroup(options: SecretManagerOptions, ops: SecretsInput[], retryCount = 0): Promise<StoreResult> {
+        const pending = new Set(ops)
+        const failures: StoreFailure[] = []
+        const fail = (inputs: SecretsInput[], error: unknown): KsmActionError | undefined => {
+            if (inputs.length === 0) return
+            for (const input of inputs) pending.delete(input)
+            const storeError =
+                error instanceof KsmActionError
+                    ? error
+                    : new KsmActionError(KsmErrorType.NETWORK_ERROR, `Unexpected error storing ${inputs.map(input => input.notation).join(', ')}`, {originalError: error})
+            failures.push({inputs, error: storeError})
+            return storeError
+        }
+        const applyFields = (data: StoreFields, fieldOps: StoreOperation[]): StoreOperation[] =>
+            fieldOps.filter(({input, value}) => {
+                try {
+                    this.applyStoreField(data, input, value)
+                    return true
+                } catch (error) {
+                    fail([input], error)
+                    return false
+                }
+            })
+
+        try {
+            // Mask source values and skip empty values before any API calls.
+            const resolvedOps: StoreOperation[] = []
             for (const input of ops) {
-                const valueToStore = this.resolveSourceValue(input.destination)
-                if (valueToStore) {
-                    this.logger.setSecret(valueToStore)
+                try {
+                    const value = this.resolveSourceValue(input.destination)
+                    if (value) {
+                        this.logger.setSecret(value)
+                    } else if (!this.logger.getBooleanInput('allow-empty-values')) {
+                        this.logger.warning(`Skipping empty value for ${input.notation}`)
+                        pending.delete(input)
+                        continue
+                    }
+                    resolvedOps.push({input, value})
+                } catch (error) {
+                    fail([input], error)
                 }
-                if (!valueToStore && !this.logger.getBooleanInput('allow-empty-values')) {
-                    this.logger.warning(`Skipping empty value for ${input.notation}`)
-                    continue
-                }
-                resolvedOps.push({input, value: valueToStore})
             }
 
-            if (resolvedOps.length === 0) return
-
-            const uid = ops[0].uid
-
-            // Fetch record once for all ops in this group
-            let secrets: KeeperSecrets
-            try {
-                secrets = await this.ksmOps.getSecrets(options, [uid])
-            } catch (error) {
-                handleKsmError(error, 'retrieve', ops[0].notation, this.logger)
-                throw error
+            if (failures.length > 0) {
+                fail(
+                    [...pending],
+                    new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not store these inputs because it could not resolve a source value for this record.')
+                )
+                return {failures}
             }
+            if (resolvedOps.length === 0) return {failures}
 
-            if (secrets.records.length === 0) {
-                if (this.logger.getBooleanInput('create-if-missing')) {
-                    await this.createNewRecord(options, resolvedOps[0].input, resolvedOps[0].value)
-                    return
+            const firstInput = resolvedOps[0].input
+            const uid = firstInput.uid
+            let record = await this.getStoreRecord(options, firstInput)
+
+            if (!record) {
+                if (!this.logger.getBooleanInput('create-if-missing')) {
+                    throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found and create-if-missing is false`)
                 }
-                throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found and create-if-missing is false`)
-            }
 
-            const record = secrets.records[0]
+                const newRecord = this.newRecordData(uid)
+                applyFields(newRecord, resolvedOps)
+                if (failures.length > 0) {
+                    fail([...pending], new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not create the record because a store operation failed validation.'))
+                    return {failures}
+                }
+
+                await this.createRecord(options, firstInput, newRecord)
+                return {failures}
+            }
 
             // Check record integrity before modification
             const integrityCheck = checkRecordIntegrity(record)
@@ -674,77 +807,73 @@ export class KsmAction {
                 this.logger.warning(`⚠️ Record structure issues detected: ${integrityCheck.invalidFields.join(', ')}`)
             }
 
-            // Handle file uploads (independent per-file API calls, no updateSecret needed)
+            // Stop the remaining operations for this record if a file upload fails.
             for (const {input} of resolvedOps.filter(op => op.input.selector === 'file')) {
-                await this.storeFileToRecord(options, record, input.destination)
-            }
-
-            // Apply all field updates together, then persist with a single updateSecret call
-            const fieldOps = resolvedOps.filter(op => op.input.selector !== 'file')
-            if (fieldOps.length === 0) return
-
-            const backup = createRecordBackup(record)
-
-            // Apply each field update, isolating per-op validation errors
-            const appliedOps: typeof fieldOps = []
-            for (const op of fieldOps) {
                 try {
-                    this.updateRecordField(record, op.input, op.value)
-                    appliedOps.push(op)
+                    await this.storeFileToRecord(options, record, input.destination)
+                    pending.delete(input)
                 } catch (error) {
-                    if (fieldOps.length === 1) {
-                        // Single-op: propagate error directly for backward compatibility
-                        restoreRecordFromBackup(record, backup)
-                        throw error
-                    }
-                    // Multi-op: log per-op error but continue processing remaining ops
-                    if (error instanceof KsmActionError) {
-                        this.logger.error(`❌ ${error.message}`)
-                    } else {
-                        this.logger.error(`❌ Failed to update ${op.input.notation}: ${error}`)
-                    }
+                    fail([input], error)
+                    fail([...pending], new KsmActionError(KsmErrorType.INVALID_CONFIG, 'The action did not attempt these operations because a file upload failed for this record.'))
+                    return {failures}
                 }
             }
 
-            if (appliedOps.length === 0) {
-                restoreRecordFromBackup(record, backup)
-                throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `All field updates failed for record ${uid}`)
-            }
+            let fieldOps = resolvedOps.filter(op => op.input.selector !== 'file')
+            if (fieldOps.length === 0) return {failures}
 
-            // Verify record integrity after all modifications
-            const postUpdateCheck = checkRecordIntegrity(record)
-            if (!postUpdateCheck.hasValidStructure) {
-                restoreRecordFromBackup(record, backup)
-                throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Record integrity check failed after modification. Changes reverted.`)
-            }
+            const maxRetries = 2
+            for (let attempt = retryCount; ; attempt++) {
+                const backup = createRecordBackup(record)
+                const appliedOps = applyFields(record.data, fieldOps)
 
-            // Persist all successful field changes in a single update call
-            try {
-                await this.ksmOps.updateSecret(options, record)
+                if (appliedOps.length === 0) {
+                    restoreRecordFromBackup(record, backup)
+                    const groupError = failures.length > 1 ? new KsmActionError(KsmErrorType.INVALID_CONFIG, `All field updates failed for record ${uid}`) : undefined
+                    return {failures, groupError}
+                }
+
+                if (!checkRecordIntegrity(record).hasValidStructure) {
+                    restoreRecordFromBackup(record, backup)
+                    throw new KsmActionError(KsmErrorType.INVALID_CONFIG, `Record integrity check failed after modification. Changes reverted.`)
+                }
+
+                try {
+                    await this.ksmOps.updateSecret(options, record)
+                } catch (error) {
+                    // Restore only the local copy. Keeper can have applied the update.
+                    restoreRecordFromBackup(record, backup)
+                    const errorMessage = getErrorMessage(error)
+                    const response = parseKsmErrorResponse(errorMessage)
+                    const isSyncError =
+                        response?.statusCode === undefined
+                            ? errorMessage.toLowerCase().includes('out of sync')
+                            : !oidcUnknownOutcomeCause(response) && (response.error === 'sync_required' || response.message?.toLowerCase().includes('out of sync'))
+                    const input = appliedOps[0].input
+                    if (!isSyncError || attempt >= maxRetries) {
+                        handleKsmError(error, 'update', input.notation, this.logger, {recordUid: record.recordUid})
+                    }
+
+                    this.logger.warning(`⚠️ Record out of sync, retrying (attempt ${attempt + 2}/${maxRetries + 1})...`)
+                    await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, attempt)))
+                    const refreshedRecord = await this.getStoreRecord(options, input)
+                    if (!refreshedRecord) {
+                        throw new KsmActionError(KsmErrorType.RECORD_NOT_FOUND, `Record ${uid} not found during update retry`)
+                    }
+
+                    // Retry only the pending field updates. Reuse their resolved values.
+                    record = refreshedRecord
+                    fieldOps = appliedOps
+                    continue
+                }
+
                 for (const {input} of appliedOps) {
                     this.logger.info(`✅ Successfully stored value to ${input.notation}`)
                 }
-            } catch (error) {
-                const errorMessage = (error as Error)?.message || String(error)
-                const isSyncError = errorMessage.toLowerCase().includes('out of sync')
-                const MAX_RETRIES = 2
-
-                if (isSyncError && retryCount < MAX_RETRIES) {
-                    this.logger.warning(`⚠️ Record out of sync, retrying (attempt ${retryCount + 2}/${MAX_RETRIES + 1})...`)
-                    await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, retryCount)))
-                    return this.storeFieldsForRecord(options, ops, retryCount + 1)
-                }
-
-                // The restore covers only the copy of the record in memory. Do not log it as a revert: Keeper may have applied the update.
-                restoreRecordFromBackup(record, backup)
-                handleKsmError(error, 'update', ops[0].notation, this.logger, {recordUid: record.recordUid})
-                throw error
+                return {failures}
             }
         } catch (error) {
-            if (error instanceof KsmActionError) {
-                throw error
-            }
-            throw new KsmActionError(KsmErrorType.NETWORK_ERROR, `Unexpected error storing ${ops.map(o => o.notation).join(', ')}`, {originalError: error})
+            return {failures, terminalError: fail([...pending], error)}
         }
     }
 
@@ -755,23 +884,19 @@ export class KsmAction {
     }
 
     async createNewRecord(options: SecretManagerOptions, input: SecretsInput, value: string): Promise<void> {
+        const newRecord = this.newRecordData(input.uid)
+        this.applyStoreField(newRecord, input, value)
+        await this.createRecord(options, input, newRecord)
+    }
+
+    private newRecordData(title: string): NewRecordData {
+        return {title, type: this.logger.getInput('new-record-type') || 'login', fields: []}
+    }
+
+    private async createRecord(options: SecretManagerOptions, input: SecretsInput, newRecord: NewRecordData): Promise<void> {
         const folderUid = this.logger.getInput('folder-uid')
         if (!folderUid) {
-            throw new Error('folder-uid input required when create-if-missing is enabled')
-        }
-
-        const fieldType = this.extractFieldType(input.notation)
-        const recordType = this.logger.getInput('new-record-type') || 'login'
-
-        const newRecord = {
-            title: input.uid,
-            type: recordType,
-            fields: [
-                {
-                    type: fieldType,
-                    value: [value]
-                }
-            ]
+            throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'folder-uid input required when create-if-missing is enabled')
         }
 
         try {
@@ -779,7 +904,6 @@ export class KsmAction {
             this.logger.info(`✅ Created new record: ${input.uid} (UID: ${recordUid})`)
         } catch (error) {
             handleKsmError(error, 'create', input.notation, this.logger, {title: input.uid, folderUid})
-            throw error
         }
     }
 
@@ -845,9 +969,28 @@ export class KsmAction {
             } catch {
                 throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Keeper configuration is invalid. Check keeper-secret-config.')
             }
-            const options = {
+            const options: SecretManagerOptions = {
                 storage,
                 throttleSleep: buildThrottleSleep(maxThrottleWaitSeconds * 1000)
+            }
+            if ((await storage.getString('authType')) === 'oauth') {
+                const hostname = await storage.getString('hostname')
+                const audience = `https://${hostname}`
+                // The SDK requests a new token before each request attempt.
+                options.oidcToken = async () => {
+                    const {ACTIONS_ID_TOKEN_REQUEST_URL: requestUrl, ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken} = process.env
+                    if (!requestUrl || !requestToken) {
+                        throw new KsmActionError(KsmErrorType.INVALID_CONFIG, 'Unable to get a GitHub ID token for OIDC authentication. Add `id-token: write` to the job.')
+                    }
+                    let token: string
+                    try {
+                        token = await getGitHubIdToken(requestUrl, requestToken, audience)
+                    } catch {
+                        throw new KsmActionError(KsmErrorType.NETWORK_ERROR, 'Unable to get an ID token from the GitHub OIDC service. Check GitHub Actions status.')
+                    }
+                    this.logger.setSecret(token)
+                    return token
+                }
             }
 
             // Separate operations by type
@@ -865,13 +1008,13 @@ export class KsmAction {
                 })
                 let uidFilter = recordUids && !hasTitles ? recordUids : undefined
 
-                let secrets = await this.ksmOps.getSecrets(options, uidFilter)
+                let secrets = await this.getSecretsForRetrieve(options, uidFilter)
                 // there's a slight chance a valid title to match a recordUID (22 url-safe base64 chars)
                 // or a missing record or record not shared to the KSM App - we need to pull all records
                 if (uidFilter && secrets.records.length < recordUids.length) {
                     uidFilter = undefined
                     this.logger.debug(`KSM Didn't get expected num records - requesting all (search by title or missing UID /not shared to the app/)`)
-                    secrets = await this.ksmOps.getSecrets(options, uidFilter)
+                    secrets = await this.getSecretsForRetrieve(options, uidFilter)
                 }
                 this.logger.debug(`Retrieved [${secrets.records.length}] secrets`)
 
@@ -898,35 +1041,29 @@ export class KsmAction {
                     groupedByUid.set(op.uid, group)
                 }
 
-                // Process different records in parallel; all ops for the same record are batched
-                // into a single fetch + single update via storeFieldsForRecord
-                const results = await Promise.allSettled(
-                    Array.from(groupedByUid.values()).map(async ops => {
-                        await this.storeFieldsForRecord(options, ops)
-                    })
-                )
-
-                // Report results
-                const failures = results.filter(r => r.status === 'rejected')
+                // Process different records in parallel. Group the field writes for each record.
+                const results = await Promise.all(Array.from(groupedByUid.values(), async ops => this.runStoreGroup(options, ops)))
+                const failures = results.flatMap(result => result.failures)
                 if (failures.length > 0) {
-                    const unknownOutcomes = failures.filter(
-                        failure => failure.status === 'rejected' && failure.reason instanceof KsmActionError && failure.reason.type === KsmErrorType.OUTCOME_UNKNOWN
-                    ).length
-                    const failureSummary = `${failures.length} store operation(s) failed${unknownOutcomes > 0 ? ` (${unknownOutcomes} with unknown outcome)` : ''}`
+                    const failedOperations = failures.reduce((count, failure) => count + failure.inputs.length, 0)
+                    const unknownOutcomes = failures.reduce((count, failure) => count + (failure.error.type === KsmErrorType.OUTCOME_UNKNOWN ? failure.inputs.length : 0), 0)
+                    const failureSummary = `${failedOperations} store operation(s) failed${unknownOutcomes > 0 ? ` (${unknownOutcomes} with unknown outcome)` : ''}`
                     this.logger.error(`❌ ${failureSummary}`)
 
-                    for (const [index, failure] of failures.entries()) {
-                        if (failure.status === 'rejected') {
-                            const error = failure.reason
-                            if (error instanceof KsmActionError) {
-                                if (error.type === KsmErrorType.PERMISSION_DENIED) {
-                                    this.logger.error(`Operation ${index + 1}: Permission denied - ${error.message}`)
-                                } else {
-                                    this.logger.error(`Operation ${index + 1}: ${error.message}`)
-                                }
-                            } else {
-                                this.logger.error(`Operation ${index + 1}: ${error}`)
+                    let index = 1
+                    for (const {failures: groupFailures, groupError} of results) {
+                        if (groupError) {
+                            this.logger.error(`Operation ${index}: ${groupError.message}`)
+                        }
+                        for (const {inputs: failedInputs, error} of groupFailures) {
+                            const prefix = error.type === KsmErrorType.PERMISSION_DENIED ? 'Permission denied - ' : ''
+                            const label = groupError ? '   ' : `Operation ${index}: `
+                            this.logger.error(`${label}${prefix}${error.message}`)
+                            const notation = failedInputs.map(input => input.notation).join(', ')
+                            if (!error.message.includes(notation)) {
+                                this.logger.error(`   Store inputs: ${notation}`)
                             }
+                            index += failedInputs.length
                         }
                     }
 

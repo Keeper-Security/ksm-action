@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0]
+
+### Added
+- KSM-1994 - OIDC authentication. Set `authType` to `oauth` in the Keeper configuration and add `id-token: write` to the job. See [OIDC authentication](README.md#oidc-authentication).
+
+### Changed
+- KSM-1989 - Updated `@keeper-security/secrets-manager-core` to 18.1.0 and rebuilt the action. Workflows that use `@v1` stay on version 1.4.1.
+- KSM-1990 - Records in directly shared NSF folders now work with retrieve, store, `create-if-missing`, and file upload and download. Each NSF folder needs its own direct share.
+- KSM-1989 - **BREAKING** A title lookup can now match records in directly shared NSF folders, so it can return a different record when titles repeat. Use record UIDs in your `secrets` input.
+- KSM-1991 - `create-if-missing` now fails before it creates a record if the target folder is not found. Set `folder-uid` to an editable shared folder, or to a directly shared NSF folder that has at least one record.
+- KSM-1860 - The step now fails when a store operation fails. Set `fail-on-store-error` to `false` to keep the old behavior.
+- KSM-1860 - Date fields require ISO 8601 values, and `create-if-missing` validates every field before it creates the record. Upload files in a separate step after the record exists.
+
+### Fixed
+- KSM-1797 - Uppercase and mixed-case `field`, `custom_field`, and `file` selectors now work like lowercase selectors in `secrets` inputs.
+- KSM-1861 - Fixed parsing of `secrets` lines.
+- KSM-1860 - Fixed error reporting for grouped store operations.
+- KSM-1994 - GitHub ID token requests now time out after 30 seconds, including retries.
+- KSM-1994 - Corrected OIDC error reporting for federated client access and for Keeper writes with an unknown outcome.
+- KSM-2057 - The workspace check for `file:` sources now rejects a directory next to the workspace whose name starts with the workspace name.
+
 ## [1.4.1]
 
 ### Changed

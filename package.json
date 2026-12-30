@@ -1,6 +1,6 @@
 {
   "name": "ksm-action",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "Keeper Secrets Manager GitHub Action",
   "main": "lib/main.js",
@@ -28,7 +28,7 @@
     "@actions/core": "^2.0.3",
     "@actions/http-client": "3.0.2",
     "@keeper-security/secrets-manager-core": "18.1.0",
-    "undici": "6.29.1"
+    "undici": "6.29.2"
   },
   "devDependencies": {
     "@keeper-security/ncc-source": "file:tools/ncc-source",
@@ -42,7 +42,7 @@
     "globals": "^17.7.0",
     "jest": "^30.5.0",
     "minimatch": "file:tools/dependency-compat/minimatch",
-    "prettier": "3.9.6",
+    "prettier": "3.9.10",
     "ts-jest": "^29.4.15",
     "typescript": "^5.9.3"
   },
@@ -50,14 +50,14 @@
     "minimatch": "$minimatch",
     "deepmerge": "$deepmerge",
     "glob@^7.1.3": "$glob",
-    "glob@>=9": "14.0.7",
+    "glob@>=9": "15.0.20",
     "flat-cache@3.2.0": {
       "rimraf": "6.1.3"
     },
-    "tar": "8.1.1",
+    "tar": "8.2.3",
     "eslint-plugin-escompat": "3.11.3",
     "@istanbuljs/load-nyc-config@1.1.0": {
-      "js-yaml": "^4.3.2"
+      "js-yaml": "^4.3.3"
     }
   }
 }

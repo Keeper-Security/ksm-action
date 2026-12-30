@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.1]
+
+### Security
+- Updated the bundled `undici` to 6.29.2 for upstream security fixes.
+
+### Changed
+- Other dependency updates are development-only and do not change the shipped action.
+
 ## [2.0.0]
 
 ### Added

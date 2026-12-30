@@ -85,17 +85,17 @@ describe('Local ncc source build', () => {
         }
     })
 
-    test('uses glob 14.0.7 in the installed CLI', () => {
+    test('uses glob 15.0.20 in the installed CLI', () => {
         const requireFromCli = createRequire(path.join(toolRoot, 'src/cli.js'))
-        expect(requireFromCli('glob/package.json')).toMatchObject({name: 'glob', version: '14.0.7'})
+        expect(requireFromCli('glob/package.json')).toMatchObject({name: 'glob', version: '15.0.20'})
     })
 
-    test('locks only glob 14.0.7 for upstream glob packages', () => {
+    test('locks only glob 15.0.20 for upstream glob packages', () => {
         const lock = nodeRequire('../package-lock.json') as {packages: Record<string, {name?: string; version: string}>}
         const versions = Object.entries(lock.packages)
             .filter(([location, pkg]) => (pkg.name ?? location.split('/').pop()) === 'glob')
             .map(([, pkg]) => pkg.version)
-        expect([...new Set(versions)]).toEqual(['14.0.7'])
+        expect([...new Set(versions)]).toEqual(['15.0.20'])
     })
 
     test('keeps the asset loader scan interfaces and path format', async () => {
@@ -104,7 +104,7 @@ describe('Local ncc source build', () => {
         const requireFromAdapter = createRequire(requireFromLoader.resolve('glob'))
         const glob = requireFromLoader('glob') as AssetGlob
         expect(requireFromLoader('glob/package.json')).toMatchObject({name: '@keeper-security/asset-relocator-glob-compat'})
-        expect(requireFromAdapter('glob-modern/package.json')).toMatchObject({name: 'glob', version: '14.0.7'})
+        expect(requireFromAdapter('glob-modern/package.json')).toMatchObject({name: 'glob', version: '15.0.20'})
 
         const fixture = path.join(directory, 'scan')
         write(path.join(fixture, 'a.txt'), '')
